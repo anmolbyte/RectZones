@@ -3408,6 +3408,8 @@ int main(int argc, const char *argv[]) {
 
         NSArray *panels = @[
             @[[RZEditor.shared viewRefreshed], @"shot-editor.png"],
+            @[[RZDisplaysUI.shared viewRefreshed], @"shot-displays.png"],
+            @[[RZSnappingUI.shared viewRefreshed], @"shot-snapping.png"],
             @[[RZShortcutsUI.shared viewRefreshed], @"shot-shortcuts.png"],
             @[[RZSettings.shared buildTriggerView], @"shot-trigger.png"],
         ];
