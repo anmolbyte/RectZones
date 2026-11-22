@@ -180,9 +180,40 @@ NSString *RZActiveUUIDFromConfig(NSDictionary *cfg, BOOL portrait) {
     return RZConfigValue(cfg, @"activePortrait", NSString.class) ?: landscape;
 }
 
+#pragma mark - Displays
+
+NSMutableDictionary<NSString *, NSString *> *RZDisplaysFromConfig(NSDictionary *cfg) {
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    NSDictionary *raw = RZConfigValue(cfg, @"displays", NSDictionary.class);
+    if (raw) {
+        for (id k in raw) {
+            id v = raw[k];
+            if ([k isKindOfClass:NSString.class] && [v isKindOfClass:NSString.class] &&
+                [(NSString *)k length] > 0 && [(NSString *)v length] > 0) {
+                out[k] = v;
+            }
+        }
+    }
+    return out;
+}
+
+NSString *RZTemplateUUIDForDisplay(NSString *displayID,
+                                   BOOL isPortrait,
+                                   NSDictionary<NSString *, NSString *> *displayTemplates,
+                                   NSString *activeUUID,
+                                   NSString *activePortraitUUID) {
+    if (displayID.length && displayTemplates) {
+        NSString *custom = displayTemplates[displayID];
+        if ([custom isKindOfClass:NSString.class] && custom.length) return custom;
+    }
+    if (isPortrait && activePortraitUUID.length) return activePortraitUUID;
+    return activeUUID;
+}
+
 NSDictionary *RZConfigDictionary(NSArray<RZTemplate *> *templates,
                                  NSString *activeUUID,
                                  NSString *activePortraitUUID,
+                                 NSDictionary<NSString *, NSString *> *displayTemplates,
                                  NSString *trigger,
                                  NSInteger customKey,
                                  NSInteger gap,
@@ -202,6 +233,7 @@ NSDictionary *RZConfigDictionary(NSArray<RZTemplate *> *templates,
     // Absent rather than mirrored: "no portrait template" is a real state, and an
     // older build reading this file must not see a key it will not understand.
     if (activePortraitUUID.length) out[@"activePortrait"] = activePortraitUUID;
+    if (displayTemplates.count) out[@"displays"] = displayTemplates;
     return out;
 }
 

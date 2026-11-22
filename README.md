@@ -29,9 +29,11 @@
   display. Every shortcut row shows a tiny preview of what it covers.
 - **Template editor** — draw zones freely or type columns × rows and hit Apply Grid.
   Name it, save it, switch templates with one click.
-- **Rotated displays get their own template** — a layout drawn for a wide screen is
-  geometrically valid on a portrait monitor and completely useless there. Save a second
-  template as *Portrait only* and each display uses the one that fits its shape.
+- **Multiple monitors & orientation defaults** — connected monitors automatically use your
+  Landscape or Portrait default template based on each monitor's orientation.
+- **Per-monitor custom snap sizings** — assign custom templates to specific monitors in the
+  *Displays* tab or Template Editor popup. RectZones remembers assignments across disconnects,
+  port changes, and reboots using hardware-derived display UUIDs.
 - **Adjustable gap** between placed windows (0–40 px; type it in the editor, it takes
   effect as soon as you leave the field), multi-monitor aware,
   Objective-C with zero dependencies.

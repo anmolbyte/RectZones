@@ -117,13 +117,30 @@ BOOL RZFrameIsPortrait(NSRect frame);
 // template for every screen — until someone deliberately assigns a second one.
 NSString *RZActiveUUIDFromConfig(NSDictionary *cfg, BOOL portrait);
 
+#pragma mark - Displays
+
+// Per-display template overrides: display identifier string -> template UUID string.
+NSMutableDictionary<NSString *, NSString *> *RZDisplaysFromConfig(NSDictionary *cfg);
+
+// Resolves the template UUID to use for a given display.
+// Checks in order:
+// 1. Explicit display override in displayTemplates
+// 2. activePortraitUUID if the display is portrait
+// 3. activeUUID (landscape default)
+NSString *RZTemplateUUIDForDisplay(NSString *displayID,
+                                   BOOL isPortrait,
+                                   NSDictionary<NSString *, NSString *> *displayTemplates,
+                                   NSString *activeUUID,
+                                   NSString *activePortraitUUID);
+
 // Encoding, ready for NSJSONSerialization. activePortraitUUID may be nil, which
 // is how "no separate portrait template" is represented — the key is then absent
 // rather than duplicating the landscape choice, so the file stays readable by an
-// older build.
+// older build. displayTemplates may also be nil or empty (absent from dict).
 NSDictionary *RZConfigDictionary(NSArray<RZTemplate *> *templates,
                                  NSString *activeUUID,
                                  NSString *activePortraitUUID,
+                                 NSDictionary<NSString *, NSString *> *displayTemplates,
                                  NSString *trigger,
                                  NSInteger customKey,
                                  NSInteger gap,

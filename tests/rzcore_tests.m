@@ -232,7 +232,7 @@ static void test_config(void) {
     ok([RZTriggerFromConfig(@{@"trigger": @"fn"}) isEqualToString:@"fn"], "explicit trigger is read");
 
     group("config round trip");
-    NSDictionary *cfg = RZConfigDictionary(RZPresetTemplates(), @"abc", nil, @"alt", 7, 12, RZDefaultShortcuts());
+    NSDictionary *cfg = RZConfigDictionary(RZPresetTemplates(), @"abc", nil, nil, @"alt", 7, 12, RZDefaultShortcuts());
     ok([NSJSONSerialization isValidJSONObject:cfg], "encoded config is serialisable");
     eqi((NSInteger)[cfg[@"templates"] count], 5, "all templates encoded");
     ok([cfg[@"trigger"] isEqualToString:@"alt"], "trigger encoded");
@@ -323,17 +323,53 @@ static void test_config(void) {
     NSArray<RZTemplate *> *ps = RZPresetTemplates();
     // Absent, not mirrored: an older build must not meet a key it cannot read,
     // and "no portrait template" has to survive a round trip as absent.
-    NSDictionary *noSplit = RZConfigDictionary(ps, @"aaa", nil, @"cmd", 0, 8, RZDefaultShortcuts());
+    NSDictionary *noSplit = RZConfigDictionary(ps, @"aaa", nil, nil, @"cmd", 0, 8, RZDefaultShortcuts());
     ok(noSplit[@"activePortrait"] == nil, "no portrait template writes no key at all");
     ok([RZActiveUUIDFromConfig(noSplit, YES) isEqualToString:@"aaa"], "and still reads back as one template everywhere");
 
-    NSDictionary *withSplit = RZConfigDictionary(ps, @"aaa", @"bbb", @"cmd", 0, 8, RZDefaultShortcuts());
+    NSDictionary *withSplit = RZConfigDictionary(ps, @"aaa", @"bbb", nil, @"cmd", 0, 8, RZDefaultShortcuts());
     ok([withSplit[@"activePortrait"] isEqualToString:@"bbb"], "a portrait template is written");
     ok([RZActiveUUIDFromConfig(withSplit, YES) isEqualToString:@"bbb"], "and reads back");
     ok([RZActiveUUIDFromConfig(withSplit, NO) isEqualToString:@"aaa"], "without disturbing landscape");
     ok([NSJSONSerialization isValidJSONObject:withSplit], "still serialisable");
-    ok(RZConfigDictionary(ps, @"aaa", @"", @"cmd", 0, 8, nil)[@"activePortrait"] == nil,
+    ok(RZConfigDictionary(ps, @"aaa", @"", nil, @"cmd", 0, 8, nil)[@"activePortrait"] == nil,
        "an empty portrait uuid is treated as unset, not written as an empty string");
+
+    group("per-display template selection");
+    NSDictionary *dt = @{@"disp-1": @"custom-1", @"disp-2": @"custom-2"};
+    ok([RZTemplateUUIDForDisplay(@"disp-1", NO, dt, @"land", @"port") isEqualToString:@"custom-1"],
+       "custom display override takes precedence on landscape display");
+    ok([RZTemplateUUIDForDisplay(@"disp-1", YES, dt, @"land", @"port") isEqualToString:@"custom-1"],
+       "custom display override takes precedence on portrait display");
+    ok([RZTemplateUUIDForDisplay(@"disp-other", NO, dt, @"land", @"port") isEqualToString:@"land"],
+       "unbound display uses landscape default when landscape");
+    ok([RZTemplateUUIDForDisplay(@"disp-other", YES, dt, @"land", @"port") isEqualToString:@"port"],
+       "unbound display uses portrait default when portrait");
+    ok([RZTemplateUUIDForDisplay(@"disp-other", YES, dt, @"land", nil) isEqualToString:@"land"],
+       "portrait display falls back to landscape when portrait default unset");
+    ok([RZTemplateUUIDForDisplay(nil, NO, dt, @"land", @"port") isEqualToString:@"land"],
+       "nil display uses orientation default");
+    ok([RZTemplateUUIDForDisplay(nil, YES, dt, @"land", @"port") isEqualToString:@"port"],
+       "nil display on portrait uses portrait default");
+
+    group("per-display config decoding");
+    ok(RZDisplaysFromConfig(nil).count == 0, "nil config yields empty displays dict");
+    ok(RZDisplaysFromConfig(@{}).count == 0, "empty config yields empty displays dict");
+    ok(RZDisplaysFromConfig(@{@"displays": @"junk"}).count == 0, "non-dict displays yields empty");
+    NSDictionary *corruptDisp = @{@"displays": @{@"d1": @123, @456: @"t1", @"d2": @"t2", @"d3": @""}};
+    NSDictionary *cleaned = RZDisplaysFromConfig(corruptDisp);
+    eqi((NSInteger)cleaned.count, 1, "only valid string-string pairs survive");
+    ok([cleaned[@"d2"] isEqualToString:@"t2"], "valid entry recovered");
+
+    group("per-display encoding");
+    NSDictionary *noDisp = RZConfigDictionary(ps, @"aaa", nil, nil, @"cmd", 0, 8, RZDefaultShortcuts());
+    ok(noDisp[@"displays"] == nil, "nil displays writes no key");
+    NSDictionary *emptyDisp = RZConfigDictionary(ps, @"aaa", nil, @{}, @"cmd", 0, 8, RZDefaultShortcuts());
+    ok(emptyDisp[@"displays"] == nil, "empty displays writes no key");
+    NSDictionary *withDisp = RZConfigDictionary(ps, @"aaa", nil, @{@"disp-uuid": @"tmpl-uuid"}, @"cmd", 0, 8, RZDefaultShortcuts());
+    ok(withDisp[@"displays"] != nil, "displays dictionary written");
+    ok([withDisp[@"displays"][@"disp-uuid"] isEqualToString:@"tmpl-uuid"], "displays mapping preserved");
+    ok([NSJSONSerialization isValidJSONObject:withDisp], "withDisp is valid JSON");
 
     group("zone model");
     NSArray *orig = @[RZZone(0, 0, .5, 1)];

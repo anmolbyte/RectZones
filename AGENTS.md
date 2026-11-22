@@ -23,8 +23,9 @@ single-file Objective-C app**: clang + Cocoa, zero external dependencies. Rectan
 | `RZDrag` | `CGEventTap` (listen-only) state machine. Modifier state is read from **every** event — `flagsChanged` alone misses remapped keys. Window-moving check runs continuously with no threshold (Rectangle's approach) plus a title-strip heuristic. Every swept zone accumulates while the trigger is held — no second modifier; drop applies the union, releasing the trigger cancels. Accumulation is bounded by the keypress, not the drag, so the path taken before pressing does not pollute the pick; selection is scoped to one screen. Edge/corner snapping (`updateSnapWithMouse`) shows `RZFootprint` after a 0.12 s dwell when dragging without the trigger; the top band is offset by the menu bar height and top corners get a title-strip allowance (see gotcha 5). |
 | Shortcuts (`RZHotkeys`) | Carbon `RegisterEventHotKey`. Cycle memory is scoped (template vs. each grid vs. corner hop) so cycles don't clobber each other. |
 | Editor (`RZEditor*`) | Code-built UI (no xibs — CLT has no ibtool). Canvas is `isFlipped=YES` to match the zone model. Selecting a template in the popup activates it. |
+| Displays UI (`RZDisplaysUI`) | Code-built UI for orientation defaults (Landscape / Portrait) and per-monitor custom template assignments. |
 | Shortcuts UI (`RZShortcutsUI`) | Press-to-record rows with mini previews (`RZMiniGridView`). Bare ⎋ cancels recording; modified ⎋ combos are recordable. |
-| `RZSettings` | One window, three tabs (Template Editor / Trigger Key / Shortcuts). |
+| `RZSettings` | One window, four tabs (Template Editor / Displays / Trigger Key / Shortcuts). |
 | `RZApp` | Menu bar item (template image drawn in `RZMenuBarImage`; a warning triangle badges the untrusted state), permission polling, single-instance guard. |
 | `RZ_SNAPSHOT` section | Alternate `main()` that renders the real UI views to PNGs for the README (no screen-recording permission needed). |
 
@@ -187,10 +188,7 @@ outside a deliberate, announced migration.
 
 - Launch at login (`SMAppService`).
 - Rectangle parity extras: previous display, center, restore.
-- Per-screen templates. Per-orientation is done (one template for landscape screens, an
-  optional second one for portrait, chosen by the screen's shape at placement time);
-  binding a template to a specific display is still open and needs a display identity
-  that survives unplugging and port changes.
+- ~~Per-screen templates.~~ **Done.** Monitors default to landscape or portrait templates based on orientation; custom templates can be assigned to individual displays and are remembered across reconnects and port changes using hardware-derived display UUIDs (`CGDisplayCreateUUIDFromDisplayID`).
 - ~~Test coverage.~~ **Done.** The pure logic — zone geometry, placement math, config
   read/write — now lives in `src/rzcore.m`, which `build.sh` compiles alongside
   `src/main.m`; the test runner is a separate `clang` target (`test.sh`) that links only

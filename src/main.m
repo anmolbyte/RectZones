@@ -36,6 +36,39 @@ static void RZLog(NSString *fmt, ...) {
 _Static_assert(RZModControl == NSEventModifierFlagControl, "RZModControl drifted from AppKit");
 _Static_assert(RZModOption  == NSEventModifierFlagOption,  "RZModOption drifted from AppKit");
 
+// Display identifier: stable across unplugging, port changes, and reboots.
+// Uses CoreGraphics's persistent UUID derived from EDID/hardware identity;
+// falls back to EDID vendor/model/serial or display name.
+static NSString *RZDisplayIDForScreen(NSScreen *screen) {
+    if (!screen) return @"";
+    NSNumber *num = screen.deviceDescription[@"NSScreenNumber"];
+    if (!num) return @"";
+    CGDirectDisplayID did = (CGDirectDisplayID)num.unsignedIntValue;
+    CFUUIDRef uuidRef = CGDisplayCreateUUIDFromDisplayID(did);
+    if (uuidRef) {
+        CFStringRef str = CFUUIDCreateString(kCFAllocatorDefault, uuidRef);
+        CFRelease(uuidRef);
+        if (str) {
+            NSString *s = CFBridgingRelease(str);
+            if (s.length) return s;
+        }
+    }
+    uint32_t v = CGDisplayVendorNumber(did);
+    uint32_t m = CGDisplayModelNumber(did);
+    uint32_t s = CGDisplaySerialNumber(did);
+    if (v || m || s) {
+        return [NSString stringWithFormat:@"EDID-%04x-%04x-%08x", v, m, s];
+    }
+    return screen.localizedName.length ? screen.localizedName : [NSString stringWithFormat:@"display-%u", did];
+}
+
+static NSString *RZDisplayNameForScreen(NSScreen *screen, NSUInteger index) {
+    if (!screen) return [NSString stringWithFormat:@"Display %lu", (unsigned long)(index + 1)];
+    NSString *name = screen.localizedName;
+    if (name.length) return name;
+    return [NSString stringWithFormat:@"Display %lu", (unsigned long)(index + 1)];
+}
+
 @interface RZStore : NSObject
 @property (nonatomic, strong) NSMutableArray<RZTemplate *> *templates;
 @property (nonatomic, copy) NSString *activeUUID;
@@ -43,6 +76,8 @@ _Static_assert(RZModOption  == NSEventModifierFlagOption,  "RZModOption drifted 
 // nil means "same template everywhere", which is what every config written
 // before this existed says, and what the app did.
 @property (nonatomic, copy) NSString *activePortraitUUID;
+// Per-display template overrides: display identifier string -> template UUID string.
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *displayTemplates;
 @property (nonatomic, copy) NSString *trigger; // cmd | alt | ctrl | fn | custom
 @property (nonatomic) NSInteger customKey;     // key held down while trigger=custom
 @property (nonatomic) NSInteger gap;           // placement gap (px, all four sides)
@@ -54,6 +89,8 @@ _Static_assert(RZModOption  == NSEventModifierFlagOption,  "RZModOption drifted 
 - (void)save;
 - (void)upsert:(RZTemplate *)t;
 - (void)removeUUID:(NSString *)uuid;
+- (void)setTemplateUUID:(NSString *)templateUUID forDisplayID:(NSString *)displayID;
+- (NSString *)customTemplateUUIDForDisplayID:(NSString *)displayID;
 @end
 
 @implementation RZStore
@@ -87,6 +124,7 @@ _Static_assert(RZModOption  == NSEventModifierFlagOption,  "RZModOption drifted 
     NSString *portrait = RZActiveUUIDFromConfig(cfg, YES);
     self.activePortraitUUID = [portrait isEqualToString:self.activeUUID] ? nil
                             : ([self findUUID:portrait] ? portrait : nil);
+    self.displayTemplates = RZDisplaysFromConfig(cfg);
     self.trigger    = RZTriggerFromConfig(cfg);
     self.customKey  = RZCustomKeyFromConfig(cfg);
     self.gap        = RZGapFromConfig(cfg);
@@ -104,19 +142,28 @@ _Static_assert(RZModOption  == NSEventModifierFlagOption,  "RZModOption drifted 
     return [self findUUID:self.activeUUID] ?: self.templates[0];
 }
 
-// The template a given display should use. Everything that places a window goes
-// through here; -active remains the editor's notion of "the one being worked on".
+// The template a given display should use. Checks per-display overrides first,
+// then falls back to orientation default (portrait/landscape), then active.
 - (RZTemplate *)activeForScreen:(NSScreen *)screen {
-    if (screen && self.activePortraitUUID && RZFrameIsPortrait(screen.frame)) {
-        RZTemplate *t = [self findUUID:self.activePortraitUUID];
-        if (t) return t;
+    if (screen) {
+        NSString *dispID = RZDisplayIDForScreen(screen);
+        NSString *uuid = RZTemplateUUIDForDisplay(dispID,
+                                                  RZFrameIsPortrait(screen.frame),
+                                                  self.displayTemplates,
+                                                  self.activeUUID,
+                                                  self.activePortraitUUID);
+        if (uuid.length) {
+            RZTemplate *t = [self findUUID:uuid];
+            if (t) return t;
+        }
     }
     return [self active];
 }
 
 - (void)save {
     NSDictionary *cfg = RZConfigDictionary(self.templates, self.activeUUID, self.activePortraitUUID,
-                                           self.trigger, self.customKey, self.gap, self.shortcuts);
+                                           self.displayTemplates, self.trigger, self.customKey,
+                                           self.gap, self.shortcuts);
     NSData *data = [NSJSONSerialization dataWithJSONObject:cfg options:NSJSONWritingPrettyPrinted error:nil];
     [data writeToFile:[self path] atomically:YES];
 }
@@ -132,7 +179,30 @@ _Static_assert(RZModOption  == NSEventModifierFlagOption,  "RZModOption drifted 
     if (t) [self.templates removeObject:t];
     if ([self.activeUUID isEqualToString:uuid]) self.activeUUID = self.templates[0].uuid;
     if ([self.activePortraitUUID isEqualToString:uuid]) self.activePortraitUUID = nil;
+    NSMutableArray *toRemove = [NSMutableArray array];
+    for (NSString *dID in self.displayTemplates) {
+        if ([self.displayTemplates[dID] isEqualToString:uuid]) {
+            [toRemove addObject:dID];
+        }
+    }
+    for (NSString *dID in toRemove) {
+        [self.displayTemplates removeObjectForKey:dID];
+    }
     [self save];
+}
+
+- (void)setTemplateUUID:(NSString *)templateUUID forDisplayID:(NSString *)displayID {
+    if (!displayID.length) return;
+    if (templateUUID.length) {
+        self.displayTemplates[displayID] = templateUUID;
+    } else {
+        [self.displayTemplates removeObjectForKey:displayID];
+    }
+    [self save];
+}
+
+- (NSString *)customTemplateUUIDForDisplayID:(NSString *)displayID {
+    return displayID.length ? self.displayTemplates[displayID] : nil;
 }
 
 @end
@@ -1327,6 +1397,12 @@ static OSStatus RZHotKeyHandler(EventHandlerCallRef next, EventRef event, void *
 @class RZApp;
 static RZApp *gApp;
 
+@interface RZDisplaysUI : NSObject
++ (instancetype)shared;
+- (NSView *)viewRefreshed;
+- (void)refresh;
+@end
+
 @interface RZEditor : NSObject
 @property (nonatomic, strong) NSView *view;
 @property (nonatomic, strong) RZEditorCanvas *canvas;
@@ -1465,14 +1541,12 @@ static RZApp *gApp;
     self.saveButton = saveBtn;
     bx2 += sf.size.width + 6;
 
-    // Which displays this template applies to. Orientation rather than identity:
-    // a rotated monitor keeps its shape across unplugging, a different port, or a
-    // resolution change, so nothing has to be remembered about the display itself.
-    self.usePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(bx2, by, 132, 26) pullsDown:NO];
-    [self.usePopup addItemsWithTitles:@[@"All displays", @"Landscape only", @"Portrait only"]];
+    // Which displays this template applies to: orientation defaults or specific monitor overrides.
+    self.usePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(bx2, by, 150, 26) pullsDown:NO];
+    [self.usePopup addItemsWithTitles:@[@"All displays", @"Landscape default", @"Portrait default"]];
     self.usePopup.toolTip = @"Which displays this template is used on when a window is dropped.";
     [c addSubview:self.usePopup];
-    bx2 += 138;
+    bx2 += 156;
 
     NSTextField *gapLabel = [NSTextField labelWithString:@"Gap"];
     gapLabel.frame = NSMakeRect(bx2, by + 5, 46, 18);
@@ -1531,7 +1605,29 @@ static RZApp *gApp;
 }
 
 - (void)syncUsePopup {
+    [self.usePopup removeAllItems];
+    [self.usePopup addItemsWithTitles:@[@"All displays", @"Landscape default", @"Portrait default"]];
+    NSArray<NSScreen *> *screens = NSScreen.screens;
+    if (screens.count > 0) {
+        [self.usePopup.menu addItem:NSMenuItem.separatorItem];
+        for (NSUInteger i = 0; i < screens.count; i++) {
+            NSString *title = [NSString stringWithFormat:@"%@ only", RZDisplayNameForScreen(screens[i], i)];
+            [self.usePopup addItemWithTitle:title];
+        }
+    }
     NSString *uuid = self.editing.uuid;
+    NSInteger sel = -1;
+    for (NSUInteger i = 0; i < screens.count; i++) {
+        NSString *dID = RZDisplayIDForScreen(screens[i]);
+        if ([[RZStore.shared customTemplateUUIDForDisplayID:dID] isEqualToString:uuid]) {
+            sel = 4 + (NSInteger)i; // index after 3 items + separator
+            break;
+        }
+    }
+    if (sel >= 0) {
+        [self.usePopup selectItemAtIndex:sel];
+        return;
+    }
     BOOL isLandscape = [RZStore.shared.activeUUID isEqualToString:uuid];
     BOOL isPortrait  = [RZStore.shared.activePortraitUUID isEqualToString:uuid];
     NSInteger idx = 0;
@@ -1561,10 +1657,17 @@ static RZApp *gApp;
     NSInteger i = self.popup.indexOfSelectedItem;
     if (i < 0 || i >= (NSInteger)RZStore.shared.templates.count) return;
     self.editing = RZStore.shared.templates[i];
-    // Selecting a template makes it active. The portrait template is the exception:
-    // it already has its own slot, and writing it into the landscape slot as well
-    // would make both slots equal, which the next load reads as "no split".
-    if (![self.editing.uuid isEqualToString:RZStore.shared.activePortraitUUID]) {
+    // Selecting a template makes it active, unless it is bound specifically to portrait
+    // or a custom monitor override.
+    BOOL isPortrait = [self.editing.uuid isEqualToString:RZStore.shared.activePortraitUUID];
+    BOOL isCustomMonitor = NO;
+    for (NSString *dID in RZStore.shared.displayTemplates) {
+        if ([RZStore.shared.displayTemplates[dID] isEqualToString:self.editing.uuid]) {
+            isCustomMonitor = YES;
+            break;
+        }
+    }
+    if (!isPortrait && !isCustomMonitor) {
         RZStore.shared.activeUUID = self.editing.uuid;
         [RZStore.shared save];
         [RZHotkeys.shared resetCycle];
@@ -1579,6 +1682,7 @@ static RZApp *gApp;
     [self reloadPopup];
     [self loadEditing];
     [gApp rebuildMenu];
+    [RZDisplaysUI.shared refresh];
 }
 
 - (void)copyTemplate {
@@ -1588,6 +1692,7 @@ static RZApp *gApp;
     [self reloadPopup];
     [self loadEditing];
     [gApp rebuildMenu];
+    [RZDisplaysUI.shared refresh];
 }
 
 - (void)deleteTemplate {
@@ -1596,6 +1701,7 @@ static RZApp *gApp;
     [self reloadPopup];
     [self loadEditing];
     [gApp rebuildMenu];
+    [RZDisplaysUI.shared refresh];
 }
 
 - (void)addZone {
@@ -1647,23 +1753,27 @@ static RZApp *gApp;
     self.editing.name = self.nameField.stringValue.length ? self.nameField.stringValue : @"Untitled";
     self.editing.zones = RZCopyZones(self.canvas.zones);
     [RZStore.shared upsert:self.editing];
-    switch (self.usePopup.indexOfSelectedItem) {
-        case 1: // landscape only — leave any portrait choice alone
-            RZStore.shared.activeUUID = self.editing.uuid;
-            break;
-        case 2: // portrait only
-            RZStore.shared.activePortraitUUID = self.editing.uuid;
-            break;
-        default: // all displays: one template everywhere, which clears the split
-            RZStore.shared.activeUUID = self.editing.uuid;
-            RZStore.shared.activePortraitUUID = nil;
-            break;
+    NSInteger sel = self.usePopup.indexOfSelectedItem;
+    if (sel == 1) { // landscape default
+        RZStore.shared.activeUUID = self.editing.uuid;
+    } else if (sel == 2) { // portrait default
+        RZStore.shared.activePortraitUUID = self.editing.uuid;
+    } else if (sel >= 4) { // specific monitor
+        NSUInteger sIdx = (NSUInteger)(sel - 4);
+        if (sIdx < NSScreen.screens.count) {
+            NSString *dID = RZDisplayIDForScreen(NSScreen.screens[sIdx]);
+            [RZStore.shared setTemplateUUID:self.editing.uuid forDisplayID:dID];
+        }
+    } else { // all displays: one template everywhere, which clears the split
+        RZStore.shared.activeUUID = self.editing.uuid;
+        RZStore.shared.activePortraitUUID = nil;
     }
     [RZStore.shared save];
     [RZHotkeys.shared resetCycle];
     [self reloadPopup];
     [self clearDirty];
     [gApp rebuildMenu];
+    [RZDisplaysUI.shared refresh];
 }
 
 @end
@@ -1897,6 +2007,264 @@ static RZApp *gApp;
 
 @end
 
+#pragma mark - Displays UI
+
+@interface RZDisplaysUI ()
+@property (nonatomic, strong) NSView *view;
+@property (nonatomic, strong) NSPopUpButton *landscapePopup;
+@property (nonatomic, strong) NSPopUpButton *portraitPopup;
+@property (nonatomic, strong) NSView *monitorsContainer;
+@property (nonatomic, strong) NSMutableArray<NSPopUpButton *> *monitorPopups;
+@property (nonatomic, strong) NSMutableArray<NSString *> *monitorDisplayIDs;
+@end
+
+@implementation RZDisplaysUI
+
++ (instancetype)shared {
+    static RZDisplaysUI *s;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        s = [RZDisplaysUI new];
+        s.monitorPopups = [NSMutableArray array];
+        s.monitorDisplayIDs = [NSMutableArray array];
+    });
+    return s;
+}
+
+- (NSView *)viewRefreshed {
+    if (!self.view) [self build];
+    [self refresh];
+    return self.view;
+}
+
+- (void)build {
+    const CGFloat width = 840, height = 480;
+    const CGFloat contentW = 560;
+    const CGFloat left = round((width - contentW) / 2);
+
+    NSView *c = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
+
+    CGFloat y = height - 36;
+
+    NSTextField *title = [NSTextField labelWithString:@"Default Templates by Orientation"];
+    title.font = [NSFont boldSystemFontOfSize:13];
+    title.frame = NSMakeRect(left, y, contentW, 20);
+    [c addSubview:title];
+    y -= 22;
+
+    NSTextField *desc = [NSTextField wrappingLabelWithString:
+        @"Connected monitors automatically use these templates by default based on their orientation."];
+    desc.font = [NSFont systemFontOfSize:11];
+    desc.textColor = NSColor.secondaryLabelColor;
+    desc.frame = NSMakeRect(left, y, contentW, 28);
+    [c addSubview:desc];
+    y -= 34;
+
+    NSTextField *lLabel = [NSTextField labelWithString:@"Landscape displays:"];
+    lLabel.font = [NSFont systemFontOfSize:12];
+    lLabel.frame = NSMakeRect(left, y + 4, 160, 20);
+    [c addSubview:lLabel];
+
+    self.landscapePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(left + 170, y, 260, 26) pullsDown:NO];
+    self.landscapePopup.target = self;
+    self.landscapePopup.action = @selector(landscapeDefaultChanged:);
+    [c addSubview:self.landscapePopup];
+    y -= 32;
+
+    NSTextField *pLabel = [NSTextField labelWithString:@"Portrait displays:"];
+    pLabel.font = [NSFont systemFontOfSize:12];
+    pLabel.frame = NSMakeRect(left, y + 4, 160, 20);
+    [c addSubview:pLabel];
+
+    self.portraitPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(left + 170, y, 260, 26) pullsDown:NO];
+    self.portraitPopup.target = self;
+    self.portraitPopup.action = @selector(portraitDefaultChanged:);
+    [c addSubview:self.portraitPopup];
+    y -= 38;
+
+    NSBox *sep = [[NSBox alloc] initWithFrame:NSMakeRect(left, y, contentW, 1)];
+    sep.boxType = NSBoxSeparator;
+    [c addSubview:sep];
+    y -= 26;
+
+    NSTextField *mTitle = [NSTextField labelWithString:@"Connected Monitors (Custom Sizing)"];
+    mTitle.font = [NSFont boldSystemFontOfSize:13];
+    mTitle.frame = NSMakeRect(left, y, contentW, 20);
+    [c addSubview:mTitle];
+    y -= 22;
+
+    NSTextField *mDesc = [NSTextField wrappingLabelWithString:
+        @"Assign custom snap sizings to specific monitors. RectZones remembers these per-monitor settings across reconnects and port changes."];
+    mDesc.font = [NSFont systemFontOfSize:11];
+    mDesc.textColor = NSColor.secondaryLabelColor;
+    mDesc.frame = NSMakeRect(left, y, contentW, 28);
+    [c addSubview:mDesc];
+    y -= 36;
+
+    CGFloat containerH = MAX(60, y - 16);
+    self.monitorsContainer = [[NSView alloc] initWithFrame:NSMakeRect(left, 16, contentW, containerH)];
+    [c addSubview:self.monitorsContainer];
+
+    self.view = c;
+}
+
+- (void)refresh {
+    if (!self.view) return;
+
+    // Landscape popup
+    [self.landscapePopup removeAllItems];
+    NSInteger lSel = 0;
+    for (NSUInteger i = 0; i < RZStore.shared.templates.count; i++) {
+        RZTemplate *t = RZStore.shared.templates[i];
+        [self.landscapePopup addItemWithTitle:t.name];
+        if ([t.uuid isEqualToString:RZStore.shared.activeUUID]) lSel = (NSInteger)i;
+    }
+    [self.landscapePopup selectItemAtIndex:lSel];
+
+    // Portrait popup
+    [self.portraitPopup removeAllItems];
+    NSString *activeName = RZStore.shared.active.name;
+    [self.portraitPopup addItemWithTitle:[NSString stringWithFormat:@"(Same as Landscape: %@)", activeName]];
+    [self.portraitPopup.menu addItem:NSMenuItem.separatorItem];
+    NSInteger pSel = 0;
+    for (NSUInteger i = 0; i < RZStore.shared.templates.count; i++) {
+        RZTemplate *t = RZStore.shared.templates[i];
+        [self.portraitPopup addItemWithTitle:t.name];
+        if (RZStore.shared.activePortraitUUID &&
+            [t.uuid isEqualToString:RZStore.shared.activePortraitUUID]) {
+            pSel = (NSInteger)(i + 2); // after item 0 and separator
+        }
+    }
+    [self.portraitPopup selectItemAtIndex:pSel];
+
+    // Connected monitors
+    [self.monitorsContainer.subviews makeObjectsPerformSelector:@selector(removeFromSuperview)];
+    [self.monitorPopups removeAllObjects];
+    [self.monitorDisplayIDs removeAllObjects];
+
+    NSArray<NSScreen *> *screens = NSScreen.screens;
+    if (!screens.count) {
+        NSTextField *none = [NSTextField labelWithString:@"No displays detected."];
+        none.font = [NSFont systemFontOfSize:12];
+        none.textColor = NSColor.secondaryLabelColor;
+        none.frame = NSMakeRect(0, self.monitorsContainer.frame.size.height - 30, 200, 20);
+        [self.monitorsContainer addSubview:none];
+        return;
+    }
+
+    CGFloat contentW = self.monitorsContainer.frame.size.width;
+    CGFloat rowH = 48;
+    CGFloat curY = self.monitorsContainer.frame.size.height - rowH;
+
+    for (NSUInteger i = 0; i < screens.count; i++) {
+        NSScreen *s = screens[i];
+        NSString *dispID = RZDisplayIDForScreen(s);
+        [self.monitorDisplayIDs addObject:dispID];
+
+        BOOL isPortrait = RZFrameIsPortrait(s.frame);
+        BOOL isPrimary = (s == NSScreen.screens.firstObject);
+        NSString *dName = RZDisplayNameForScreen(s, i);
+
+        NSTextField *icon = [NSTextField labelWithString:@"🖥"];
+        icon.font = [NSFont systemFontOfSize:18];
+        icon.frame = NSMakeRect(0, curY + 10, 26, 26);
+        [self.monitorsContainer addSubview:icon];
+
+        NSString *orientStr = isPortrait ? @"Portrait" : @"Landscape";
+        NSString *det = [NSString stringWithFormat:@"%@%@ · %.0f×%.0f",
+                         isPrimary ? @"Primary display · " : @"",
+                         orientStr, s.frame.size.width, s.frame.size.height];
+
+        NSTextField *nLabel = [NSTextField labelWithString:dName];
+        nLabel.font = [NSFont boldSystemFontOfSize:12];
+        nLabel.frame = NSMakeRect(30, curY + 22, 250, 18);
+        [self.monitorsContainer addSubview:nLabel];
+
+        NSTextField *dLabel = [NSTextField labelWithString:det];
+        dLabel.font = [NSFont systemFontOfSize:10];
+        dLabel.textColor = NSColor.secondaryLabelColor;
+        dLabel.frame = NSMakeRect(30, curY + 4, 250, 16);
+        [self.monitorsContainer addSubview:dLabel];
+
+        NSPopUpButton *mp = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(286, curY + 10, contentW - 286, 26) pullsDown:NO];
+        mp.tag = (NSInteger)i;
+        mp.target = self;
+        mp.action = @selector(monitorPopupChanged:);
+
+        RZTemplate *defaultT = isPortrait
+            ? (RZStore.shared.activePortraitUUID ? [RZStore.shared findUUID:RZStore.shared.activePortraitUUID] : RZStore.shared.active)
+            : RZStore.shared.active;
+        NSString *defTitle = [NSString stringWithFormat:@"Default (%@: %@)", orientStr, defaultT ? defaultT.name : @"Halves"];
+        [mp addItemWithTitle:defTitle];
+        [mp.menu addItem:NSMenuItem.separatorItem];
+
+        NSString *customUUID = [RZStore.shared customTemplateUUIDForDisplayID:dispID];
+        NSInteger mSel = 0;
+        for (NSUInteger ti = 0; ti < RZStore.shared.templates.count; ti++) {
+            RZTemplate *t = RZStore.shared.templates[ti];
+            [mp addItemWithTitle:t.name];
+            if (customUUID && [t.uuid isEqualToString:customUUID]) {
+                mSel = (NSInteger)(ti + 2);
+            }
+        }
+        [mp selectItemAtIndex:mSel];
+
+        [self.monitorsContainer addSubview:mp];
+        [self.monitorPopups addObject:mp];
+
+        curY -= rowH;
+        if (curY < 0) break;
+    }
+}
+
+- (void)landscapeDefaultChanged:(NSPopUpButton *)sender {
+    NSInteger idx = sender.indexOfSelectedItem;
+    if (idx >= 0 && idx < (NSInteger)RZStore.shared.templates.count) {
+        RZStore.shared.activeUUID = RZStore.shared.templates[idx].uuid;
+        [RZStore.shared save];
+        [RZHotkeys.shared resetCycle];
+        [self refresh];
+        [gApp rebuildMenu];
+    }
+}
+
+- (void)portraitDefaultChanged:(NSPopUpButton *)sender {
+    NSInteger idx = sender.indexOfSelectedItem;
+    if (idx == 0) {
+        RZStore.shared.activePortraitUUID = nil; // Same as landscape
+    } else {
+        NSInteger tIdx = idx - 2;
+        if (tIdx >= 0 && tIdx < (NSInteger)RZStore.shared.templates.count) {
+            RZStore.shared.activePortraitUUID = RZStore.shared.templates[tIdx].uuid;
+        }
+    }
+    [RZStore.shared save];
+    [RZHotkeys.shared resetCycle];
+    [self refresh];
+    [gApp rebuildMenu];
+}
+
+- (void)monitorPopupChanged:(NSPopUpButton *)sender {
+    NSInteger sIdx = sender.tag;
+    if (sIdx < 0 || sIdx >= (NSInteger)self.monitorDisplayIDs.count) return;
+    NSString *dispID = self.monitorDisplayIDs[(NSUInteger)sIdx];
+    NSInteger itemIdx = sender.indexOfSelectedItem;
+    if (itemIdx == 0) {
+        [RZStore.shared setTemplateUUID:nil forDisplayID:dispID];
+    } else {
+        NSInteger tIdx = itemIdx - 2;
+        if (tIdx >= 0 && tIdx < (NSInteger)RZStore.shared.templates.count) {
+            NSString *tUUID = RZStore.shared.templates[tIdx].uuid;
+            [RZStore.shared setTemplateUUID:tUUID forDisplayID:dispID];
+        }
+    }
+    [RZHotkeys.shared resetCycle];
+    [self refresh];
+    [gApp rebuildMenu];
+}
+
+@end
+
 #pragma mark - Settings window
 
 @interface RZSettings : NSObject <NSWindowDelegate>
@@ -1906,6 +2274,7 @@ static RZApp *gApp;
 @property (nonatomic, strong) id keyMonitor;
 + (instancetype)shared;
 - (void)open;
+- (void)openToTab:(NSString *)tabID;
 @end
 
 @implementation RZSettings
@@ -1921,18 +2290,27 @@ static RZApp *gApp;
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     if (!self.window) [self build];
     [self.tabs tabViewItemAtIndex:0].view = [RZEditor.shared viewRefreshed];
-    [self.tabs tabViewItemAtIndex:2].view = [RZShortcutsUI.shared viewRefreshed];
+    [self.tabs tabViewItemAtIndex:1].view = [RZDisplaysUI.shared viewRefreshed];
+    [self.tabs tabViewItemAtIndex:3].view = [RZShortcutsUI.shared viewRefreshed];
     [self refreshTriggerRadios];
     [self.window center];
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
 }
 
+- (void)openToTab:(NSString *)tabID {
+    [self open];
+    if (tabID.length) {
+        [self.tabs selectTabViewItemWithIdentifier:tabID];
+    }
+}
+
 - (void)build {
     NSView *editorView = [RZEditor.shared viewRefreshed];
+    NSView *displaysView = [RZDisplaysUI.shared viewRefreshed];
     NSView *shortcutView = [RZShortcutsUI.shared viewRefreshed];
     NSSize es = editorView.frame.size;
-    CGFloat maxH = MAX(es.height, shortcutView.frame.size.height);
+    CGFloat maxH = MAX(es.height, MAX(shortcutView.frame.size.height, displaysView.frame.size.height));
     NSRect frame = NSMakeRect(0, 0, es.width + 28, maxH + 74);
     NSWindow *w = [[NSWindow alloc] initWithContentRect:frame
                                               styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
@@ -1949,15 +2327,20 @@ static RZApp *gApp;
     t1.view = editorView;
     [self.tabs addTabViewItem:t1];
 
-    NSTabViewItem *t2 = [[NSTabViewItem alloc] initWithIdentifier:@"trigger"];
-    t2.label = @"Trigger Key";
-    t2.view = [self buildTriggerView];
+    NSTabViewItem *t2 = [[NSTabViewItem alloc] initWithIdentifier:@"displays"];
+    t2.label = @"Displays";
+    t2.view = displaysView;
     [self.tabs addTabViewItem:t2];
 
-    NSTabViewItem *t3 = [[NSTabViewItem alloc] initWithIdentifier:@"shortcuts"];
-    t3.label = @"Shortcuts";
-    t3.view = [RZShortcutsUI.shared viewRefreshed];
+    NSTabViewItem *t3 = [[NSTabViewItem alloc] initWithIdentifier:@"trigger"];
+    t3.label = @"Trigger Key";
+    t3.view = [self buildTriggerView];
     [self.tabs addTabViewItem:t3];
+
+    NSTabViewItem *t4 = [[NSTabViewItem alloc] initWithIdentifier:@"shortcuts"];
+    t4.label = @"Shortcuts";
+    t4.view = shortcutView;
+    [self.tabs addTabViewItem:t4];
 
     [w.contentView addSubview:self.tabs];
     self.window = w;
@@ -2175,6 +2558,17 @@ static NSImage *RZMenuBarImage(BOOL trusted) {
             }
         }];
     }
+
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(screenParametersChanged:)
+                                                 name:NSApplicationDidChangeScreenParametersNotification
+                                               object:nil];
+}
+
+- (void)screenParametersChanged:(NSNotification *)notification {
+    [self rebuildMenu];
+    [RZOverlay.shared hide];
+    [RZDisplaysUI.shared refresh];
 }
 
 - (void)setMenuBarTrusted:(BOOL)trusted {
@@ -2197,6 +2591,24 @@ static NSImage *RZMenuBarImage(BOOL trusted) {
         [menu addItem:NSMenuItem.separatorItem];
     }
 
+    NSArray<NSScreen *> *screens = NSScreen.screens;
+    if (screens.count > 0) {
+        NSMenuItem *header = [[NSMenuItem alloc] initWithTitle:@"Displays" action:nil keyEquivalent:@""];
+        header.enabled = NO;
+        [menu addItem:header];
+        for (NSUInteger i = 0; i < screens.count; i++) {
+            NSScreen *s = screens[i];
+            NSString *dName = RZDisplayNameForScreen(s, i);
+            RZTemplate *activeT = [RZStore.shared activeForScreen:s];
+            NSString *orient = RZFrameIsPortrait(s.frame) ? @"Portrait" : @"Landscape";
+            NSString *title = [NSString stringWithFormat:@"  %@ (%@): %@", dName, orient, activeT.name];
+            NSMenuItem *dItem = [[NSMenuItem alloc] initWithTitle:title action:@selector(openDisplaysTab) keyEquivalent:@""];
+            dItem.target = self;
+            [menu addItem:dItem];
+        }
+        [menu addItem:NSMenuItem.separatorItem];
+    }
+
     NSMenuItem *settings = [[NSMenuItem alloc] initWithTitle:@"Settings…"
                                                       action:@selector(openSettings) keyEquivalent:@","];
     settings.target = self;
@@ -2210,6 +2622,10 @@ static NSImage *RZMenuBarImage(BOOL trusted) {
 
 - (void)openSettings {
     [RZSettings.shared open];
+}
+
+- (void)openDisplaysTab {
+    [RZSettings.shared openToTab:@"displays"];
 }
 
 - (void)openAXSettings {
