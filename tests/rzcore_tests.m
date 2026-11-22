@@ -232,7 +232,7 @@ static void test_config(void) {
     ok([RZTriggerFromConfig(@{@"trigger": @"fn"}) isEqualToString:@"fn"], "explicit trigger is read");
 
     group("config round trip");
-    NSDictionary *cfg = RZConfigDictionary(RZPresetTemplates(), @"abc", nil, nil, @"alt", 7, 12, RZDefaultShortcuts());
+    NSDictionary *cfg = RZConfigDictionary(RZPresetTemplates(), @"abc", nil, nil, @"alt", 7, 12, RZDefaultShortcuts(), nil);
     ok([NSJSONSerialization isValidJSONObject:cfg], "encoded config is serialisable");
     eqi((NSInteger)[cfg[@"templates"] count], 5, "all templates encoded");
     ok([cfg[@"trigger"] isEqualToString:@"alt"], "trigger encoded");
@@ -323,16 +323,16 @@ static void test_config(void) {
     NSArray<RZTemplate *> *ps = RZPresetTemplates();
     // Absent, not mirrored: an older build must not meet a key it cannot read,
     // and "no portrait template" has to survive a round trip as absent.
-    NSDictionary *noSplit = RZConfigDictionary(ps, @"aaa", nil, nil, @"cmd", 0, 8, RZDefaultShortcuts());
+    NSDictionary *noSplit = RZConfigDictionary(ps, @"aaa", nil, nil, @"cmd", 0, 8, RZDefaultShortcuts(), nil);
     ok(noSplit[@"activePortrait"] == nil, "no portrait template writes no key at all");
     ok([RZActiveUUIDFromConfig(noSplit, YES) isEqualToString:@"aaa"], "and still reads back as one template everywhere");
 
-    NSDictionary *withSplit = RZConfigDictionary(ps, @"aaa", @"bbb", nil, @"cmd", 0, 8, RZDefaultShortcuts());
+    NSDictionary *withSplit = RZConfigDictionary(ps, @"aaa", @"bbb", nil, @"cmd", 0, 8, RZDefaultShortcuts(), nil);
     ok([withSplit[@"activePortrait"] isEqualToString:@"bbb"], "a portrait template is written");
     ok([RZActiveUUIDFromConfig(withSplit, YES) isEqualToString:@"bbb"], "and reads back");
     ok([RZActiveUUIDFromConfig(withSplit, NO) isEqualToString:@"aaa"], "without disturbing landscape");
     ok([NSJSONSerialization isValidJSONObject:withSplit], "still serialisable");
-    ok(RZConfigDictionary(ps, @"aaa", @"", nil, @"cmd", 0, 8, nil)[@"activePortrait"] == nil,
+    ok(RZConfigDictionary(ps, @"aaa", @"", nil, @"cmd", 0, 8, nil, nil)[@"activePortrait"] == nil,
        "an empty portrait uuid is treated as unset, not written as an empty string");
 
     group("per-display template selection");
@@ -362,14 +362,96 @@ static void test_config(void) {
     ok([cleaned[@"d2"] isEqualToString:@"t2"], "valid entry recovered");
 
     group("per-display encoding");
-    NSDictionary *noDisp = RZConfigDictionary(ps, @"aaa", nil, nil, @"cmd", 0, 8, RZDefaultShortcuts());
+    NSDictionary *noDisp = RZConfigDictionary(ps, @"aaa", nil, nil, @"cmd", 0, 8, RZDefaultShortcuts(), nil);
     ok(noDisp[@"displays"] == nil, "nil displays writes no key");
-    NSDictionary *emptyDisp = RZConfigDictionary(ps, @"aaa", nil, @{}, @"cmd", 0, 8, RZDefaultShortcuts());
+    NSDictionary *emptyDisp = RZConfigDictionary(ps, @"aaa", nil, @{}, @"cmd", 0, 8, RZDefaultShortcuts(), nil);
     ok(emptyDisp[@"displays"] == nil, "empty displays writes no key");
-    NSDictionary *withDisp = RZConfigDictionary(ps, @"aaa", nil, @{@"disp-uuid": @"tmpl-uuid"}, @"cmd", 0, 8, RZDefaultShortcuts());
+    NSDictionary *withDisp = RZConfigDictionary(ps, @"aaa", nil, @{@"disp-uuid": @"tmpl-uuid"}, @"cmd", 0, 8, RZDefaultShortcuts(), nil);
     ok(withDisp[@"displays"] != nil, "displays dictionary written");
     ok([withDisp[@"displays"][@"disp-uuid"] isEqualToString:@"tmpl-uuid"], "displays mapping preserved");
     ok([NSJSONSerialization isValidJSONObject:withDisp], "withDisp is valid JSON");
+
+    group("snapping config and zone resolution");
+    NSDictionary *defSnap = RZDefaultSnappingConfig();
+    ok([defSnap[@"portraitTop"] isEqualToString:@"topHalf"], "portrait top defaults to topHalf");
+    ok([defSnap[@"portraitBottom"] isEqualToString:@"bottomHalf"], "portrait bottom defaults to bottomHalf");
+    ok([defSnap[@"landscapeTop"] isEqualToString:@"maximize"], "landscape top defaults to maximize");
+    ok([defSnap[@"landscapeBottom"] isEqualToString:@"thirds"], "landscape bottom defaults to thirds");
+    eqi([defSnap[@"cornerCustomWidth"] integerValue], 50, "custom corner width defaults to 50");
+
+    NSDictionary *snapCfgRound = RZConfigDictionary(ps, @"aaa", nil, nil, @"cmd", 0, 8, nil, defSnap);
+    ok(snapCfgRound[@"snapping"] != nil, "snapping dictionary encoded");
+    ok([snapCfgRound[@"snapping"][@"portraitTop"] isEqualToString:@"topHalf"], "snapping preserved in config");
+
+    // Decoding corrupt or custom snapping configs
+    ok(RZSnappingConfigFromConfig(nil).count == 8, "nil config gets defaults");
+    ok(RZSnappingConfigFromConfig(@{}).count == 8, "empty config gets defaults");
+    NSDictionary *customSnapIn = @{@"snapping": @{@"portraitTop": @"maximize", @"cornerCustomWidth": @35, @"cornerCustomHeight": @150}};
+    NSDictionary *customDecoded = RZSnappingConfigFromConfig(customSnapIn);
+    ok([customDecoded[@"portraitTop"] isEqualToString:@"maximize"], "custom portraitTop recovered");
+    eqi([customDecoded[@"cornerCustomWidth"] integerValue], 35, "valid custom corner width recovered");
+    eqi([customDecoded[@"cornerCustomHeight"] integerValue], 50, "out-of-range corner height clamped to default");
+
+    // Template zone ratio lookup
+    NSArray *halvesZones = @[RZZone(0, 0, 0.5, 1), RZZone(0.5, 0, 0.5, 1)];
+    NSDictionary *tzLeft = RZTemplateZoneAtRatio(halvesZones, 0.0, 0.0);
+    eqd([tzLeft[@"w"] doubleValue], 0.5, "left half found at (0, 0)");
+    eqd([tzLeft[@"x"] doubleValue], 0.0, "left half origin x is 0");
+    NSDictionary *tzRight = RZTemplateZoneAtRatio(halvesZones, 1.0, 0.5);
+    eqd([tzRight[@"x"] doubleValue], 0.5, "right half found at (1, 0.5)");
+    ok(RZTemplateZoneAtRatio(@[], 0.5, 0.5) == nil, "empty template returns nil");
+
+    // Pointer zone snapping on Portrait display (1080x1920)
+    NSRect portFrame = NSMakeRect(0, 0, 1080, 1920);
+    NSRect portVis = NSMakeRect(0, 0, 1080, 1895); // 25px menu bar
+    // Slamming to top edge
+    NSDictionary *snapTopPort = RZSnapZoneForPointer(NSMakePoint(540, 1910), portFrame, portVis, YES, nil, halvesZones);
+    ok(snapTopPort != nil, "top slam detected on portrait");
+    ok([snapTopPort[@"kind"] isEqualToString:@"top"], "kind is top");
+    eqd([snapTopPort[@"zone"][@"h"] doubleValue], 0.5, "portrait top slam defaults to TOP HALF (h=0.5)");
+    eqd([snapTopPort[@"zone"][@"y"] doubleValue], 0.0, "portrait top slam defaults to TOP HALF (y=0)");
+    eqd([snapTopPort[@"zone"][@"w"] doubleValue], 1.0, "portrait top slam spans full width (w=1.0)");
+
+    // Slamming to bottom edge
+    NSDictionary *snapBotPort = RZSnapZoneForPointer(NSMakePoint(540, 5), portFrame, portVis, YES, nil, halvesZones);
+    ok(snapBotPort != nil, "bottom slam detected on portrait");
+    ok([snapBotPort[@"kind"] isEqualToString:@"bottom"], "kind is bottom");
+    eqd([snapBotPort[@"zone"][@"h"] doubleValue], 0.5, "portrait bottom slam defaults to BOTTOM HALF (h=0.5)");
+    eqd([snapBotPort[@"zone"][@"y"] doubleValue], 0.5, "portrait bottom slam starts at y=0.5");
+
+    // Corners on portrait default to quarters
+    NSDictionary *snapTLPort = RZSnapZoneForPointer(NSMakePoint(5, 1900), portFrame, portVis, YES, nil, halvesZones);
+    ok(snapTLPort != nil, "top-left corner detected on portrait");
+    ok([snapTLPort[@"kind"] isEqualToString:@"tl"], "kind is tl");
+    eqd([snapTLPort[@"zone"][@"w"] doubleValue], 0.5, "corner width is 0.5");
+    eqd([snapTLPort[@"zone"][@"h"] doubleValue], 0.5, "corner height is 0.5");
+
+    // Pointer zone snapping on Landscape display (2304x1296)
+    NSRect landFrame = NSMakeRect(0, 0, 2304, 1296);
+    NSRect landVis = NSMakeRect(0, 0, 2304, 1266);
+    NSDictionary *snapTopLand = RZSnapZoneForPointer(NSMakePoint(1152, 1290), landFrame, landVis, NO, nil, halvesZones);
+    ok(snapTopLand != nil, "top slam detected on landscape");
+    eqd([snapTopLand[@"zone"][@"w"] doubleValue], 1.0, "landscape top slam maximizes (w=1.0)");
+    eqd([snapTopLand[@"zone"][@"h"] doubleValue], 1.0, "landscape top slam maximizes (h=1.0)");
+
+    // Custom corner size tweak: 40% width, 60% height
+    NSDictionary *customCornerSnap = @{@"landscapeCorners": @"custom", @"cornerCustomWidth": @40, @"cornerCustomHeight": @60};
+    NSDictionary *snapTLCustom = RZSnapZoneForPointer(NSMakePoint(5, 1280), landFrame, landVis, NO, customCornerSnap, halvesZones);
+    ok(snapTLCustom != nil, "custom corner detected");
+    eqd([snapTLCustom[@"zone"][@"w"] doubleValue], 0.4, "custom corner width 0.4");
+    eqd([snapTLCustom[@"zone"][@"h"] doubleValue], 0.6, "custom corner height 0.6");
+
+    // Halves corner mode on portrait
+    NSDictionary *halvesCornerSnap = @{@"portraitCorners": @"halves"};
+    NSDictionary *snapTLHalves = RZSnapZoneForPointer(NSMakePoint(5, 1900), portFrame, portVis, YES, halvesCornerSnap, halvesZones);
+    eqd([snapTLHalves[@"zone"][@"w"] doubleValue], 1.0, "halves corner mode on portrait gives top half width");
+    eqd([snapTLHalves[@"zone"][@"h"] doubleValue], 0.5, "halves corner mode on portrait gives top half height");
+
+    // Snap to active template mode
+    NSDictionary *tmplSnap = @{@"portraitTop": @"template"};
+    NSArray *threeRows = @[RZZone(0, 0, 1, 1.0/3.0), RZZone(0, 1.0/3.0, 1, 1.0/3.0), RZZone(0, 2.0/3.0, 1, 1.0/3.0)];
+    NSDictionary *snapTopTmpl = RZSnapZoneForPointer(NSMakePoint(540, 1910), portFrame, portVis, YES, tmplSnap, threeRows);
+    eqd([snapTopTmpl[@"zone"][@"h"] doubleValue], 1.0/3.0, "template mode snaps to top row of three-row template");
 
     group("zone model");
     NSArray *orig = @[RZZone(0, 0, .5, 1)];

@@ -137,6 +137,7 @@ NSString *RZTemplateUUIDForDisplay(NSString *displayID,
 // is how "no separate portrait template" is represented — the key is then absent
 // rather than duplicating the landscape choice, so the file stays readable by an
 // older build. displayTemplates may also be nil or empty (absent from dict).
+// snapping holds edge/corner snap preferences (absent if nil or empty).
 NSDictionary *RZConfigDictionary(NSArray<RZTemplate *> *templates,
                                  NSString *activeUUID,
                                  NSString *activePortraitUUID,
@@ -144,7 +145,28 @@ NSDictionary *RZConfigDictionary(NSArray<RZTemplate *> *templates,
                                  NSString *trigger,
                                  NSInteger customKey,
                                  NSInteger gap,
-                                 NSDictionary *shortcuts);
+                                 NSDictionary *shortcuts,
+                                 NSDictionary *snapping);
+
+#pragma mark - Snapping
+
+// Defaults: portrait top/bottom snap to halves, landscape top to maximize,
+// landscape bottom to thirds, corners to quarters.
+NSDictionary *RZDefaultSnappingConfig(void);
+NSMutableDictionary *RZSnappingConfigFromConfig(NSDictionary *cfg);
+
+// Finds the zone in a template that covers or is closest to normalized ratio (rx, ry).
+NSMutableDictionary *RZTemplateZoneAtRatio(NSArray *zones, double rx, double ry);
+
+// Resolves edge & corner snapping for a dragged window.
+// Returns a dictionary with keys @"zone" (NSDictionary) and @"kind" (NSString),
+// or nil if the pointer is not within any snap threshold.
+NSDictionary *RZSnapZoneForPointer(NSPoint ns,
+                                   NSRect frame,
+                                   NSRect visibleFrame,
+                                   BOOL isPortrait,
+                                   NSDictionary *snapConfig,
+                                   NSArray *templateZones);
 
 #pragma mark - Diagnostics
 

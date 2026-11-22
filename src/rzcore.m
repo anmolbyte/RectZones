@@ -217,7 +217,8 @@ NSDictionary *RZConfigDictionary(NSArray<RZTemplate *> *templates,
                                  NSString *trigger,
                                  NSInteger customKey,
                                  NSInteger gap,
-                                 NSDictionary *shortcuts) {
+                                 NSDictionary *shortcuts,
+                                 NSDictionary *snapping) {
     NSMutableArray *ts = [NSMutableArray array];
     for (RZTemplate *t in templates) {
         if (!t.uuid || !t.name || !t.zones) continue;
@@ -234,7 +235,206 @@ NSDictionary *RZConfigDictionary(NSArray<RZTemplate *> *templates,
     // older build reading this file must not see a key it will not understand.
     if (activePortraitUUID.length) out[@"activePortrait"] = activePortraitUUID;
     if (displayTemplates.count) out[@"displays"] = displayTemplates;
+    if (snapping.count) out[@"snapping"] = snapping;
     return out;
+}
+
+#pragma mark - Snapping
+
+NSDictionary *RZDefaultSnappingConfig(void) {
+    return @{
+        @"portraitTop": @"topHalf",
+        @"portraitBottom": @"bottomHalf",
+        @"portraitCorners": @"quarters",
+        @"landscapeTop": @"maximize",
+        @"landscapeBottom": @"thirds",
+        @"landscapeCorners": @"quarters",
+        @"cornerCustomWidth": @50,
+        @"cornerCustomHeight": @50
+    };
+}
+
+NSMutableDictionary *RZSnappingConfigFromConfig(NSDictionary *cfg) {
+    NSMutableDictionary *out = [RZDefaultSnappingConfig() mutableCopy];
+    NSDictionary *raw = RZConfigValue(cfg, @"snapping", NSDictionary.class);
+    if (raw) {
+        for (NSString *key in @[@"portraitTop", @"portraitBottom", @"portraitCorners",
+                                @"landscapeTop", @"landscapeBottom", @"landscapeCorners"]) {
+            id v = raw[key];
+            if ([v isKindOfClass:NSString.class] && [(NSString *)v length] > 0) {
+                out[key] = v;
+            }
+        }
+        for (NSString *key in @[@"cornerCustomWidth", @"cornerCustomHeight"]) {
+            id v = raw[key];
+            if ([v isKindOfClass:NSNumber.class]) {
+                NSInteger val = [(NSNumber *)v integerValue];
+                if (val >= 10 && val <= 90) out[key] = @(val);
+            }
+        }
+    }
+    return out;
+}
+
+NSMutableDictionary *RZTemplateZoneAtRatio(NSArray *zones, double rx, double ry) {
+    if (!zones.count) return nil;
+    for (id item in zones) {
+        if (![item isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *z = item;
+        double x = [z[@"x"] doubleValue], y = [z[@"y"] doubleValue];
+        double w = [z[@"w"] doubleValue], h = [z[@"h"] doubleValue];
+        if (rx >= x && rx <= x + w && ry >= y && ry <= y + h) {
+            return [z mutableCopy];
+        }
+    }
+    NSDictionary *best = nil;
+    double bestDist = 1e9;
+    for (id item in zones) {
+        if (![item isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *z = item;
+        double cx = [z[@"x"] doubleValue] + [z[@"w"] doubleValue] / 2.0;
+        double cy = [z[@"y"] doubleValue] + [z[@"h"] doubleValue] / 2.0;
+        double dist = hypot(rx - cx, ry - cy);
+        if (dist < bestDist) {
+            bestDist = dist;
+            best = z;
+        }
+    }
+    return best ? [best mutableCopy] : nil;
+}
+
+NSDictionary *RZSnapZoneForPointer(NSPoint ns,
+                                   NSRect frame,
+                                   NSRect visibleFrame,
+                                   BOOL isPortrait,
+                                   NSDictionary *snapConfig,
+                                   NSArray *templateZones) {
+    CGFloat m = 16.0;
+    CGFloat menuH = NSMaxY(frame) - NSMaxY(visibleFrame);
+    CGFloat topM = menuH + m;
+    CGFloat topCornerM = menuH + 34.0; // title-strip depth
+
+    BOOL left = (ns.x - NSMinX(frame)) <= m;
+    BOOL right = (NSMaxX(frame) - ns.x) <= m;
+    BOOL top = (NSMaxY(frame) - ns.y) <= topM;
+    BOOL topCorner = (NSMaxY(frame) - ns.y) <= topCornerM;
+    BOOL bottom = (ns.y - NSMinY(frame)) <= m;
+
+    NSString *area = nil;
+    if (topCorner && left)         area = @"tl";
+    else if (topCorner && right)   area = @"tr";
+    else if (bottom && left)       area = @"bl";
+    else if (bottom && right)      area = @"br";
+    else if (top)                  area = @"top";
+    else if (bottom)               area = @"bottom";
+    else if (left)                 area = @"left";
+    else if (right)                area = @"right";
+
+    if (!area) return nil;
+
+    NSDictionary *sc = snapConfig ?: RZDefaultSnappingConfig();
+    NSString *pTop = sc[@"portraitTop"] ?: @"topHalf";
+    NSString *pBottom = sc[@"portraitBottom"] ?: @"bottomHalf";
+    NSString *pCorners = sc[@"portraitCorners"] ?: @"quarters";
+    NSString *lTop = sc[@"landscapeTop"] ?: @"maximize";
+    NSString *lBottom = sc[@"landscapeBottom"] ?: @"thirds";
+    NSString *lCorners = sc[@"landscapeCorners"] ?: @"quarters";
+
+    double customW = [(NSNumber *)(sc[@"cornerCustomWidth"] ?: @50) doubleValue] / 100.0;
+    double customH = [(NSNumber *)(sc[@"cornerCustomHeight"] ?: @50) doubleValue] / 100.0;
+    if (customW < 0.10 || customW > 0.90) customW = 0.5;
+    if (customH < 0.10 || customH > 0.90) customH = 0.5;
+
+    NSDictionary *zone = nil;
+    NSString *kind = area;
+
+    if ([area isEqualToString:@"top"]) {
+        NSString *action = isPortrait ? pTop : lTop;
+        if ([action isEqualToString:@"topHalf"]) {
+            zone = RZZone(0, 0, 1, 0.5);
+        } else if ([action isEqualToString:@"maximize"]) {
+            zone = RZZone(0, 0, 1, 1);
+        } else if ([action isEqualToString:@"topThird"]) {
+            zone = RZZone(0, 0, 1, 1.0 / 3.0);
+        } else if ([action isEqualToString:@"topTwoThirds"]) {
+            zone = RZZone(0, 0, 1, 2.0 / 3.0);
+        } else if ([action isEqualToString:@"template"]) {
+            zone = RZTemplateZoneAtRatio(templateZones, 0.5, 0.0);
+        }
+        if (!zone) zone = isPortrait ? RZZone(0, 0, 1, 0.5) : RZZone(0, 0, 1, 1);
+    } else if ([area isEqualToString:@"bottom"]) {
+        NSString *action = isPortrait ? pBottom : lBottom;
+        if ([action isEqualToString:@"bottomHalf"]) {
+            zone = RZZone(0, 0.5, 1, 0.5);
+        } else if ([action isEqualToString:@"bottomThird"]) {
+            zone = RZZone(0, 2.0 / 3.0, 1, 1.0 / 3.0);
+        } else if ([action isEqualToString:@"bottomTwoThirds"]) {
+            zone = RZZone(0, 1.0 / 3.0, 1, 2.0 / 3.0);
+        } else if ([action isEqualToString:@"template"]) {
+            zone = RZTemplateZoneAtRatio(templateZones, 0.5, 1.0);
+        } else {
+            // "thirds" or default for landscape
+            double rx = (ns.x - NSMinX(visibleFrame)) / MAX(NSWidth(visibleFrame), 1.0);
+            if (rx < 0.20)       { zone = RZZone(0, 0, 1.0 / 3, 1);       kind = @"b0"; }
+            else if (rx < 0.40)  { zone = RZZone(0, 0, 2.0 / 3, 1);       kind = @"b01"; }
+            else if (rx <= 0.60) { zone = RZZone(1.0 / 3, 0, 1.0 / 3, 1); kind = @"b1"; }
+            else if (rx < 0.80)  { zone = RZZone(1.0 / 3, 0, 2.0 / 3, 1); kind = @"b12"; }
+            else                 { zone = RZZone(2.0 / 3, 0, 1.0 / 3, 1); kind = @"b2"; }
+        }
+        if (!zone) zone = isPortrait ? RZZone(0, 0.5, 1, 0.5) : RZZone(0, 0, 1, 1);
+    } else if ([area isEqualToString:@"left"]) {
+        NSString *action = isPortrait ? pCorners : lCorners;
+        if ([action isEqualToString:@"template"]) {
+            zone = RZTemplateZoneAtRatio(templateZones, 0.0, 0.5);
+        }
+        if (!zone) zone = RZZone(0, 0, 0.5, 1);
+    } else if ([area isEqualToString:@"right"]) {
+        NSString *action = isPortrait ? pCorners : lCorners;
+        if ([action isEqualToString:@"template"]) {
+            zone = RZTemplateZoneAtRatio(templateZones, 1.0, 0.5);
+        }
+        if (!zone) zone = RZZone(0.5, 0, 0.5, 1);
+    } else {
+        // Corners: tl, tr, bl, br
+        NSString *action = isPortrait ? pCorners : lCorners;
+        if ([action isEqualToString:@"halves"]) {
+            if (isPortrait) {
+                // Top half for top corners, bottom half for bottom corners
+                if ([area isEqualToString:@"tl"] || [area isEqualToString:@"tr"]) {
+                    zone = RZZone(0, 0, 1, 0.5);
+                } else {
+                    zone = RZZone(0, 0.5, 1, 0.5);
+                }
+            } else {
+                // Left half for left corners, right half for right corners
+                if ([area isEqualToString:@"tl"] || [area isEqualToString:@"bl"]) {
+                    zone = RZZone(0, 0, 0.5, 1);
+                } else {
+                    zone = RZZone(0.5, 0, 0.5, 1);
+                }
+            }
+        } else if ([action isEqualToString:@"custom"]) {
+            if ([area isEqualToString:@"tl"])      zone = RZZone(0, 0, customW, customH);
+            else if ([area isEqualToString:@"tr"]) zone = RZZone(1.0 - customW, 0, customW, customH);
+            else if ([area isEqualToString:@"bl"]) zone = RZZone(0, 1.0 - customH, customW, customH);
+            else if ([area isEqualToString:@"br"]) zone = RZZone(1.0 - customW, 1.0 - customH, customW, customH);
+        } else if ([action isEqualToString:@"template"]) {
+            if ([area isEqualToString:@"tl"])      zone = RZTemplateZoneAtRatio(templateZones, 0.0, 0.0);
+            else if ([area isEqualToString:@"tr"]) zone = RZTemplateZoneAtRatio(templateZones, 1.0, 0.0);
+            else if ([area isEqualToString:@"bl"]) zone = RZTemplateZoneAtRatio(templateZones, 0.0, 1.0);
+            else if ([area isEqualToString:@"br"]) zone = RZTemplateZoneAtRatio(templateZones, 1.0, 1.0);
+        }
+        if (!zone) {
+            // Default quarters
+            if ([area isEqualToString:@"tl"])      zone = RZZone(0, 0, 0.5, 0.5);
+            else if ([area isEqualToString:@"tr"]) zone = RZZone(0.5, 0, 0.5, 0.5);
+            else if ([area isEqualToString:@"bl"]) zone = RZZone(0, 0.5, 0.5, 0.5);
+            else if ([area isEqualToString:@"br"]) zone = RZZone(0.5, 0.5, 0.5, 0.5);
+        }
+    }
+
+    if (!zone) return nil;
+    return @{@"zone": zone, @"kind": kind};
 }
 
 #pragma mark - Diagnostics
