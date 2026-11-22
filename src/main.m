@@ -162,6 +162,41 @@ static NSString *RZDisplayNameForScreen(NSScreen *screen, NSUInteger index) {
     return [self active];
 }
 
+- (NSMutableDictionary *)snappingForScreen:(NSScreen *)screen {
+    if (!screen) return RZSnappingConfigForDisplay(nil, NO, self.snapping);
+    NSString *dispID = RZDisplayIDForScreen(screen);
+    BOOL isPortrait = RZFrameIsPortrait(screen.frame);
+    return RZSnappingConfigForDisplay(dispID, isPortrait, self.snapping);
+}
+
+- (NSDictionary *)customSnappingForDisplayID:(NSString *)displayID {
+    if (!displayID.length) return nil;
+    NSDictionary *displays = self.snapping[@"displays"];
+    if ([displays isKindOfClass:NSDictionary.class]) {
+        return displays[displayID];
+    }
+    return nil;
+}
+
+- (void)setCustomSnapping:(NSDictionary *)custom forDisplayID:(NSString *)displayID {
+    if (!displayID.length) return;
+    NSMutableDictionary *displays = self.snapping[@"displays"];
+    if (![displays isKindOfClass:NSMutableDictionary.class]) {
+        displays = [NSMutableDictionary dictionary];
+        self.snapping[@"displays"] = displays;
+    }
+    if (custom.count > 0) {
+        displays[displayID] = [custom mutableCopy];
+    } else {
+        [displays removeObjectForKey:displayID];
+    }
+    [self save];
+}
+
+- (void)removeCustomSnappingForDisplayID:(NSString *)displayID {
+    [self setCustomSnapping:nil forDisplayID:displayID];
+}
+
 - (void)save {
     NSDictionary *cfg = RZConfigDictionary(self.templates, self.activeUUID, self.activePortraitUUID,
                                            self.displayTemplates, self.trigger, self.customKey,
@@ -864,11 +899,12 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
 
     NSPoint ns = RZNSFromCG(p);
     RZTemplate *activeT = [RZStore.shared activeForScreen:screen];
+    NSDictionary *snapCfg = [RZStore.shared snappingForScreen:screen];
     NSDictionary *res = RZSnapZoneForPointer(ns,
                                              screen.frame,
                                              screen.visibleFrame,
                                              RZFrameIsPortrait(screen.frame),
-                                             RZStore.shared.snapping,
+                                             snapCfg,
                                              activeT.zones);
     if (!res) { [self clearSnap]; return; }
 
@@ -1388,6 +1424,19 @@ static RZApp *gApp;
 + (instancetype)shared;
 - (NSView *)viewRefreshed;
 - (void)refresh;
+@end
+
+@interface RZSnappingUI : NSObject
++ (instancetype)shared;
+- (NSView *)viewRefreshed;
+- (void)refresh;
+- (void)selectDisplayID:(NSString *)dID;
+@end
+
+@interface RZSettings : NSObject
++ (instancetype)shared;
+- (void)open;
+- (void)openToTab:(NSString *)tabID;
 @end
 
 @interface RZEditor : NSObject
@@ -2141,7 +2190,6 @@ static RZApp *gApp;
         return;
     }
 
-    CGFloat contentW = self.monitorsContainer.frame.size.width;
     CGFloat rowH = 48;
     CGFloat curY = 0;
 
@@ -2175,7 +2223,7 @@ static RZApp *gApp;
         dLabel.frame = NSMakeRect(30, curY + 20, 250, 16);
         [self.monitorsContainer addSubview:dLabel];
 
-        NSPopUpButton *mp = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(286, curY + 6, contentW - 286, 26) pullsDown:NO];
+        NSPopUpButton *mp = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(286, curY + 6, 155, 26) pullsDown:NO];
         mp.tag = (NSInteger)i;
         mp.target = self;
         mp.action = @selector(monitorPopupChanged:);
@@ -2201,8 +2249,26 @@ static RZApp *gApp;
         [self.monitorsContainer addSubview:mp];
         [self.monitorPopups addObject:mp];
 
+        BOOL hasCustomSnap = ([RZStore.shared customSnappingForDisplayID:dispID] != nil);
+        NSButton *snapBtn = [NSButton buttonWithTitle:hasCustomSnap ? @"● Snapping…" : @"Snapping…"
+                                               target:self
+                                               action:@selector(customizeSnappingClicked:)];
+        snapBtn.bezelStyle = NSBezelStyleRounded;
+        snapBtn.tag = (NSInteger)i;
+        snapBtn.toolTip = hasCustomSnap ? @"Custom snapping is active for this display. Click to edit." : @"Inheriting orientation default. Click to customize.";
+        snapBtn.frame = NSMakeRect(448, curY + 6, 112, 26);
+        [self.monitorsContainer addSubview:snapBtn];
+
         curY += rowH;
     }
+}
+
+- (void)customizeSnappingClicked:(NSButton *)sender {
+    NSInteger sIdx = sender.tag;
+    if (sIdx < 0 || sIdx >= (NSInteger)self.monitorDisplayIDs.count) return;
+    NSString *dispID = self.monitorDisplayIDs[(NSUInteger)sIdx];
+    [RZSettings.shared openToTab:@"snapping"];
+    [RZSnappingUI.shared selectDisplayID:dispID];
 }
 
 - (void)landscapeDefaultChanged:(NSPopUpButton *)sender {
@@ -2257,6 +2323,7 @@ static RZApp *gApp;
 
 @interface RZInteractiveScreenView : RZFlippedView
 @property (nonatomic) BOOL isPortrait;
+@property (nonatomic) CGFloat aspectRatio;
 @property (nonatomic, copy) NSString *selectedArea;
 @property (nonatomic, copy) void (^onAreaSelected)(NSString *area);
 @property (nonatomic, strong) NSDictionary *snapping;
@@ -2267,9 +2334,15 @@ static RZApp *gApp;
 
 - (NSRect)bezelRect {
     if (self.isPortrait) {
-        return NSMakeRect(floor(NSMidX(self.bounds) - 75), 14, 150, 240);
+        CGFloat ar = self.aspectRatio > 0.1 ? self.aspectRatio : (10.0 / 16.0);
+        CGFloat h = 230;
+        CGFloat w = MAX(120, MIN(170, floor(h * ar)));
+        return NSMakeRect(floor(NSMidX(self.bounds) - w / 2.0), 14, w, h);
     } else {
-        return NSMakeRect(floor(NSMidX(self.bounds) - 120), 22, 240, 150);
+        CGFloat ar = self.aspectRatio > 0.1 ? self.aspectRatio : (16.0 / 10.0);
+        CGFloat w = 240;
+        CGFloat h = MAX(110, MIN(160, floor(w / ar)));
+        return NSMakeRect(floor(NSMidX(self.bounds) - w / 2.0), 22, w, h);
     }
 }
 
@@ -2448,9 +2521,12 @@ static RZApp *gApp;
 
 @end
 
-@interface RZSnappingUI : NSObject
+@interface RZSnappingUI ()
 @property (nonatomic, strong) NSView *view;
-@property (nonatomic, strong) NSSegmentedControl *orientControl;
+@property (nonatomic, strong) NSPopUpButton *targetPopup;
+@property (nonatomic, strong) NSButton *customCheckbox;
+@property (nonatomic, strong) NSButton *revertButton;
+@property (nonatomic, strong) NSTextField *targetDescLabel;
 @property (nonatomic, strong) RZInteractiveScreenView *screenView;
 @property (nonatomic, strong) NSTextField *statusLabel;
 @property (nonatomic, strong) NSPopUpButton *cornerTLPopup;
@@ -2463,10 +2539,12 @@ static RZApp *gApp;
 @property (nonatomic, strong) NSPopUpButton *edgeRightPopup;
 @property (nonatomic, strong) NSTextField *cornerWField;
 @property (nonatomic, strong) NSTextField *cornerHField;
+@property (nonatomic, copy) NSString *selectedDisplayID;
 @property (nonatomic) BOOL isPortrait;
 + (instancetype)shared;
 - (NSView *)viewRefreshed;
 - (void)refresh;
+- (void)selectDisplayID:(NSString *)dID;
 @end
 
 @implementation RZSnappingUI
@@ -2567,7 +2645,7 @@ static NSArray<NSArray<NSString *> *> *RZRightEdgeOptions(void) {
     c.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
     CGFloat padX = 24;
-    CGFloat y = 18;
+    CGFloat y = 16;
 
     NSTextField *title = [NSTextField labelWithString:@"Window Snapping (Edge & Corner Dragging)"];
     title.font = [NSFont boldSystemFontOfSize:13];
@@ -2577,22 +2655,42 @@ static NSArray<NSArray<NSString *> *> *RZRightEdgeOptions(void) {
 
     NSTextField *desc = [NSTextField wrappingLabelWithString:
         @"Configure snap actions when dragging windows to screen edges or corners without holding the trigger key. "
-        @"Click any edge or corner on the preview screen to inspect its footprint."];
+        @"Assign default behaviors by orientation, or customize snapping individually for each connected monitor."];
     desc.font = [NSFont systemFontOfSize:11];
     desc.textColor = NSColor.secondaryLabelColor;
     desc.frame = NSMakeRect(padX, y, width - 2 * padX, 28);
     [c addSubview:desc];
     y += 32;
 
-    // Orientation switcher
-    self.orientControl = [NSSegmentedControl segmentedControlWithLabels:@[@"🖥  Landscape Displays", @"📱  Portrait Displays"]
-                                                           trackingMode:NSSegmentSwitchTrackingSelectOne
-                                                                 target:self
-                                                                 action:@selector(orientationChanged:)];
-    self.orientControl.frame = NSMakeRect(padX, y, 320, 26);
-    self.orientControl.selectedSegment = 0;
-    [c addSubview:self.orientControl];
-    y += 36;
+    // Target display row
+    NSTextField *targetLbl = [NSTextField labelWithString:@"Configure for:"];
+    targetLbl.font = [NSFont boldSystemFontOfSize:12];
+    targetLbl.frame = NSMakeRect(padX, y + 2, 95, 20);
+    [c addSubview:targetLbl];
+
+    self.targetPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(padX + 96, y, 290, 26) pullsDown:NO];
+    self.targetPopup.target = self;
+    self.targetPopup.action = @selector(targetPopupChanged:);
+    [c addSubview:self.targetPopup];
+
+    self.customCheckbox = [NSButton checkboxWithTitle:@"Use custom snapping for this display" target:self action:@selector(customCheckboxToggled:)];
+    self.customCheckbox.frame = NSMakeRect(padX + 396, y + 2, 250, 22);
+    self.customCheckbox.hidden = YES;
+    [c addSubview:self.customCheckbox];
+
+    self.revertButton = [NSButton buttonWithTitle:@"Reset to Default" target:self action:@selector(revertToDefaultClicked:)];
+    self.revertButton.bezelStyle = NSBezelStyleRounded;
+    self.revertButton.frame = NSMakeRect(padX + 652, y - 1, 130, 26);
+    self.revertButton.hidden = YES;
+    [c addSubview:self.revertButton];
+    y += 30;
+
+    self.targetDescLabel = [NSTextField labelWithString:@""];
+    self.targetDescLabel.font = [NSFont systemFontOfSize:11];
+    self.targetDescLabel.textColor = NSColor.secondaryLabelColor;
+    self.targetDescLabel.frame = NSMakeRect(padX, y, width - 2 * padX, 18);
+    [c addSubview:self.targetDescLabel];
+    y += 22;
 
     CGFloat contentTopY = y;
 
@@ -2756,64 +2854,183 @@ static NSArray<NSArray<NSString *> *> *RZRightEdgeOptions(void) {
     self.view = c;
 }
 
+- (void)reloadTargetPopup {
+    [self.targetPopup removeAllItems];
+    [self.targetPopup addItemWithTitle:@"🖥  Landscape Displays (Default)"];
+    self.targetPopup.lastItem.representedObject = @"landscape";
+    [self.targetPopup addItemWithTitle:@"📱  Portrait Displays (Default)"];
+    self.targetPopup.lastItem.representedObject = @"portrait";
+
+    NSArray<NSScreen *> *screens = NSScreen.screens;
+    if (screens.count > 0) {
+        [self.targetPopup.menu addItem:NSMenuItem.separatorItem];
+        for (NSUInteger i = 0; i < screens.count; i++) {
+            NSScreen *s = screens[i];
+            NSString *dID = RZDisplayIDForScreen(s);
+            BOOL isPort = RZFrameIsPortrait(s.frame);
+            BOOL hasCustom = ([RZStore.shared customSnappingForDisplayID:dID] != nil);
+            NSString *dName = RZDisplayNameForScreen(s, i);
+            NSString *title = [NSString stringWithFormat:@"%@  %@%@ (%@)",
+                               isPort ? @"📱" : @"🖥",
+                               dName,
+                               (s == screens.firstObject) ? @" · Main" : @"",
+                               hasCustom ? @"Custom" : (isPort ? @"Portrait Default" : @"Landscape Default")];
+            [self.targetPopup addItemWithTitle:title];
+            self.targetPopup.lastItem.representedObject = dID;
+        }
+    }
+
+    NSInteger selIdx = 0;
+    if (self.selectedDisplayID.length) {
+        for (NSInteger i = 3; i < self.targetPopup.numberOfItems; i++) {
+            NSMenuItem *item = [self.targetPopup itemAtIndex:i];
+            if ([item.representedObject isKindOfClass:NSString.class] &&
+                [item.representedObject isEqualToString:self.selectedDisplayID]) {
+                selIdx = i;
+                break;
+            }
+        }
+    } else {
+        selIdx = self.isPortrait ? 1 : 0;
+    }
+    [self.targetPopup selectItemAtIndex:selIdx];
+}
+
 - (void)refresh {
     if (!self.view) return;
-    NSDictionary *s = RZStore.shared.snapping;
-    BOOL p = self.isPortrait;
-    self.orientControl.selectedSegment = p ? 1 : 0;
+    [self reloadTargetPopup];
+
+    BOOL isDisplay = (self.selectedDisplayID.length > 0);
+    BOOL isPort = self.isPortrait;
+    NSScreen *matchedScreen = nil;
+    if (isDisplay) {
+        for (NSScreen *s in NSScreen.screens) {
+            if ([RZDisplayIDForScreen(s) isEqualToString:self.selectedDisplayID]) {
+                matchedScreen = s;
+                isPort = RZFrameIsPortrait(s.frame);
+                self.isPortrait = isPort;
+                break;
+            }
+        }
+    }
+
+    NSDictionary *eff = RZSnappingConfigForDisplay(self.selectedDisplayID, isPort, RZStore.shared.snapping);
+    BOOL isCustom = isDisplay && [eff[@"isCustom"] boolValue];
+
+    if (isDisplay) {
+        self.customCheckbox.hidden = NO;
+        self.customCheckbox.state = isCustom ? NSControlStateValueOn : NSControlStateValueOff;
+        self.revertButton.hidden = !isCustom;
+        if (isCustom) {
+            self.targetDescLabel.stringValue = @"Custom window snapping active for this display. Settings only apply to this monitor.";
+        } else {
+            NSString *defName = isPort ? @"Portrait Default" : @"Landscape Default";
+            self.targetDescLabel.stringValue = [NSString stringWithFormat:@"Inheriting %@. Check 'Use custom snapping' (or change any setting below) to customize.", defName];
+        }
+    } else {
+        self.customCheckbox.hidden = YES;
+        self.revertButton.hidden = YES;
+        self.targetDescLabel.stringValue = isPort
+            ? @"Default window snapping for all portrait (vertical) displays without custom snapping."
+            : @"Default window snapping for all landscape displays without custom snapping.";
+    }
 
     // Corner popups
-    NSString *tlVal = p ? (s[@"portraitTL"] ?: s[@"portraitCorners"] ?: @"quarters")
-                        : (s[@"landscapeTL"] ?: s[@"landscapeCorners"] ?: @"quarters");
-    NSString *trVal = p ? (s[@"portraitTR"] ?: s[@"portraitCorners"] ?: @"quarters")
-                        : (s[@"landscapeTR"] ?: s[@"landscapeCorners"] ?: @"quarters");
-    NSString *blVal = p ? (s[@"portraitBL"] ?: s[@"portraitCorners"] ?: @"quarters")
-                        : (s[@"landscapeBL"] ?: s[@"landscapeCorners"] ?: @"quarters");
-    NSString *brVal = p ? (s[@"portraitBR"] ?: s[@"portraitCorners"] ?: @"quarters")
-                        : (s[@"landscapeBR"] ?: s[@"landscapeCorners"] ?: @"quarters");
-
-    RZPopulatePopup(self.cornerTLPopup, RZCornerOptions(), tlVal);
-    RZPopulatePopup(self.cornerTRPopup, RZCornerOptions(), trVal);
-    RZPopulatePopup(self.cornerBLPopup, RZCornerOptions(), blVal);
-    RZPopulatePopup(self.cornerBRPopup, RZCornerOptions(), brVal);
+    RZPopulatePopup(self.cornerTLPopup, RZCornerOptions(), eff[@"tl"] ?: @"quarters");
+    RZPopulatePopup(self.cornerTRPopup, RZCornerOptions(), eff[@"tr"] ?: @"quarters");
+    RZPopulatePopup(self.cornerBLPopup, RZCornerOptions(), eff[@"bl"] ?: @"quarters");
+    RZPopulatePopup(self.cornerBRPopup, RZCornerOptions(), eff[@"br"] ?: @"quarters");
 
     // Edge popups
-    NSString *topVal = p ? (s[@"portraitTop"] ?: @"topHalf")
-                         : (s[@"landscapeTop"] ?: @"maximize");
-    NSString *botVal = p ? (s[@"portraitBottom"] ?: @"bottomHalf")
-                         : (s[@"landscapeBottom"] ?: @"thirds");
-    NSString *lVal   = p ? (s[@"portraitLeft"] ?: @"leftHalf")
-                         : (s[@"landscapeLeft"] ?: @"leftHalf");
-    NSString *rVal   = p ? (s[@"portraitRight"] ?: @"rightHalf")
-                         : (s[@"landscapeRight"] ?: @"rightHalf");
-
-    RZPopulatePopup(self.edgeTopPopup, RZTopEdgeOptions(p), topVal);
-    RZPopulatePopup(self.edgeBottomPopup, RZBottomEdgeOptions(p), botVal);
-    RZPopulatePopup(self.edgeLeftPopup, RZLeftEdgeOptions(), lVal);
-    RZPopulatePopup(self.edgeRightPopup, RZRightEdgeOptions(), rVal);
+    RZPopulatePopup(self.edgeTopPopup, RZTopEdgeOptions(isPort), eff[@"top"] ?: (isPort ? @"topHalf" : @"maximize"));
+    RZPopulatePopup(self.edgeBottomPopup, RZBottomEdgeOptions(isPort), eff[@"bottom"] ?: (isPort ? @"bottomHalf" : @"thirds"));
+    RZPopulatePopup(self.edgeLeftPopup, RZLeftEdgeOptions(), eff[@"left"] ?: @"leftHalf");
+    RZPopulatePopup(self.edgeRightPopup, RZRightEdgeOptions(), eff[@"right"] ?: @"rightHalf");
 
     // Custom sizes
-    NSInteger cw = [(NSNumber *)(s[@"cornerCustomWidth"] ?: @50) integerValue];
-    NSInteger ch = [(NSNumber *)(s[@"cornerCustomHeight"] ?: @50) integerValue];
+    NSInteger cw = [(NSNumber *)(eff[@"cornerCustomWidth"] ?: @50) integerValue];
+    NSInteger ch = [(NSNumber *)(eff[@"cornerCustomHeight"] ?: @50) integerValue];
     self.cornerWField.integerValue = cw;
     self.cornerHField.integerValue = ch;
 
     // Screen preview
-    self.screenView.isPortrait = p;
-    self.screenView.snapping = s;
+    self.screenView.isPortrait = isPort;
+    if (matchedScreen) {
+        self.screenView.aspectRatio = matchedScreen.frame.size.width / MAX(matchedScreen.frame.size.height, 1);
+    } else {
+        self.screenView.aspectRatio = isPort ? (10.0 / 16.0) : (16.0 / 10.0);
+    }
+    self.screenView.snapping = eff;
     if (!self.screenView.selectedArea.length) {
         self.screenView.selectedArea = @"tl";
     }
-    self.screenView.templateZones = p
-        ? (RZStore.shared.activePortraitUUID ? [RZStore.shared findUUID:RZStore.shared.activePortraitUUID].zones : RZStore.shared.active.zones)
-        : RZStore.shared.active.zones;
+
+    if (matchedScreen) {
+        self.screenView.templateZones = [RZStore.shared activeForScreen:matchedScreen].zones;
+    } else {
+        self.screenView.templateZones = isPort
+            ? (RZStore.shared.activePortraitUUID ? [RZStore.shared findUUID:RZStore.shared.activePortraitUUID].zones : RZStore.shared.active.zones)
+            : RZStore.shared.active.zones;
+    }
     [self.screenView setNeedsDisplay:YES];
     [self updateStatusLabel];
 }
 
-- (void)orientationChanged:(NSSegmentedControl *)sender {
-    self.isPortrait = (sender.selectedSegment == 1);
+- (void)targetPopupChanged:(NSPopUpButton *)sender {
+    NSInteger idx = sender.indexOfSelectedItem;
+    if (idx == 0) {
+        self.selectedDisplayID = nil;
+        self.isPortrait = NO;
+    } else if (idx == 1) {
+        self.selectedDisplayID = nil;
+        self.isPortrait = YES;
+    } else if (idx >= 3) {
+        NSString *dID = sender.selectedItem.representedObject;
+        self.selectedDisplayID = dID;
+        for (NSScreen *s in NSScreen.screens) {
+            if ([RZDisplayIDForScreen(s) isEqualToString:dID]) {
+                self.isPortrait = RZFrameIsPortrait(s.frame);
+                break;
+            }
+        }
+    }
     [self refresh];
+}
+
+- (void)selectDisplayID:(NSString *)dID {
+    self.selectedDisplayID = dID;
+    for (NSScreen *s in NSScreen.screens) {
+        if ([RZDisplayIDForScreen(s) isEqualToString:dID]) {
+            self.isPortrait = RZFrameIsPortrait(s.frame);
+            break;
+        }
+    }
+    if (!self.view) [self build];
+    [self reloadTargetPopup];
+    [self refresh];
+}
+
+- (void)customCheckboxToggled:(NSButton *)sender {
+    if (!self.selectedDisplayID.length) return;
+    if (sender.state == NSControlStateValueOn) {
+        NSMutableDictionary *cloned = [RZSnappingConfigForDisplay(nil, self.isPortrait, RZStore.shared.snapping) mutableCopy];
+        [cloned removeObjectForKey:@"displays"];
+        [cloned removeObjectForKey:@"isCustom"];
+        [RZStore.shared setCustomSnapping:cloned forDisplayID:self.selectedDisplayID];
+    } else {
+        [RZStore.shared removeCustomSnappingForDisplayID:self.selectedDisplayID];
+    }
+    [self reloadTargetPopup];
+    [self refresh];
+    [RZDisplaysUI.shared refresh];
+}
+
+- (void)revertToDefaultClicked:(NSButton *)sender {
+    if (!self.selectedDisplayID.length) return;
+    [RZStore.shared removeCustomSnappingForDisplayID:self.selectedDisplayID];
+    [self reloadTargetPopup];
+    [self refresh];
+    [RZDisplaysUI.shared refresh];
 }
 
 - (void)selectArea:(NSString *)area {
@@ -2835,7 +3052,8 @@ static NSArray<NSArray<NSString *> *> *RZRightEdgeOptions(void) {
         @"br": @"Bottom-Right (↘)"
     };
     NSString *name = areaNames[area] ?: area;
-    NSDictionary *z = RZZoneForArea(area, self.isPortrait, RZStore.shared.snapping, self.screenView.templateZones, 0.5);
+    NSDictionary *eff = RZSnappingConfigForDisplay(self.selectedDisplayID, self.isPortrait, RZStore.shared.snapping);
+    NSDictionary *z = RZZoneForArea(area, self.isPortrait, eff, self.screenView.templateZones, 0.5);
     NSString *dim = z ? [NSString stringWithFormat:@"%.0f%% × %.0f%%", [z[@"w"] doubleValue] * 100.0, [z[@"h"] doubleValue] * 100.0] : @"";
     self.statusLabel.stringValue = [NSString stringWithFormat:@"Selected: %@ · Footprint: %@", name, dim];
 }
@@ -2845,21 +3063,33 @@ static NSArray<NSArray<NSString *> *> *RZRightEdgeOptions(void) {
     NSString *val = sender.selectedItem.representedObject;
     if (!area || !val) return;
 
-    NSMutableDictionary *s = RZStore.shared.snapping;
-    BOOL p = self.isPortrait;
+    if (self.selectedDisplayID.length) {
+        NSMutableDictionary *custom = [[RZStore.shared customSnappingForDisplayID:self.selectedDisplayID] mutableCopy];
+        if (!custom) {
+            custom = [RZSnappingConfigForDisplay(nil, self.isPortrait, RZStore.shared.snapping) mutableCopy];
+            [custom removeObjectForKey:@"displays"];
+            [custom removeObjectForKey:@"isCustom"];
+        }
+        custom[area] = val;
+        [RZStore.shared setCustomSnapping:custom forDisplayID:self.selectedDisplayID];
+        [self reloadTargetPopup];
+        [self refresh];
+        [RZDisplaysUI.shared refresh];
+    } else {
+        NSMutableDictionary *s = RZStore.shared.snapping;
+        BOOL p = self.isPortrait;
+        if ([area isEqualToString:@"tl"])      s[p ? @"portraitTL" : @"landscapeTL"] = val;
+        else if ([area isEqualToString:@"tr"]) s[p ? @"portraitTR" : @"landscapeTR"] = val;
+        else if ([area isEqualToString:@"bl"]) s[p ? @"portraitBL" : @"landscapeBL"] = val;
+        else if ([area isEqualToString:@"br"]) s[p ? @"portraitBR" : @"landscapeBR"] = val;
+        else if ([area isEqualToString:@"top"]) s[p ? @"portraitTop" : @"landscapeTop"] = val;
+        else if ([area isEqualToString:@"bottom"]) s[p ? @"portraitBottom" : @"landscapeBottom"] = val;
+        else if ([area isEqualToString:@"left"]) s[p ? @"portraitLeft" : @"landscapeLeft"] = val;
+        else if ([area isEqualToString:@"right"]) s[p ? @"portraitRight" : @"landscapeRight"] = val;
+        [RZStore.shared save];
+        [self refresh];
+    }
 
-    if ([area isEqualToString:@"tl"])      s[p ? @"portraitTL" : @"landscapeTL"] = val;
-    else if ([area isEqualToString:@"tr"]) s[p ? @"portraitTR" : @"landscapeTR"] = val;
-    else if ([area isEqualToString:@"bl"]) s[p ? @"portraitBL" : @"landscapeBL"] = val;
-    else if ([area isEqualToString:@"br"]) s[p ? @"portraitBR" : @"landscapeBR"] = val;
-    else if ([area isEqualToString:@"top"]) s[p ? @"portraitTop" : @"landscapeTop"] = val;
-    else if ([area isEqualToString:@"bottom"]) s[p ? @"portraitBottom" : @"landscapeBottom"] = val;
-    else if ([area isEqualToString:@"left"]) s[p ? @"portraitLeft" : @"landscapeLeft"] = val;
-    else if ([area isEqualToString:@"right"]) s[p ? @"portraitRight" : @"landscapeRight"] = val;
-
-    [RZStore.shared save];
-
-    self.screenView.snapping = s;
     self.screenView.selectedArea = area;
     [self.screenView setNeedsDisplay:YES];
     [self updateStatusLabel];
@@ -2870,19 +3100,33 @@ static NSArray<NSArray<NSString *> *> *RZRightEdgeOptions(void) {
     NSInteger h = MAX(10, MIN(90, self.cornerHField.integerValue));
     self.cornerWField.integerValue = w;
     self.cornerHField.integerValue = h;
-    RZStore.shared.snapping[@"cornerCustomWidth"] = @(w);
-    RZStore.shared.snapping[@"cornerCustomHeight"] = @(h);
-    [RZStore.shared save];
-    self.screenView.snapping = RZStore.shared.snapping;
-    [self.screenView setNeedsDisplay:YES];
-    [self updateStatusLabel];
+
+    if (self.selectedDisplayID.length) {
+        NSMutableDictionary *custom = [[RZStore.shared customSnappingForDisplayID:self.selectedDisplayID] mutableCopy];
+        if (!custom) {
+            custom = [RZSnappingConfigForDisplay(nil, self.isPortrait, RZStore.shared.snapping) mutableCopy];
+            [custom removeObjectForKey:@"displays"];
+            [custom removeObjectForKey:@"isCustom"];
+        }
+        custom[@"cornerCustomWidth"] = @(w);
+        custom[@"cornerCustomHeight"] = @(h);
+        [RZStore.shared setCustomSnapping:custom forDisplayID:self.selectedDisplayID];
+        [self reloadTargetPopup];
+        [self refresh];
+        [RZDisplaysUI.shared refresh];
+    } else {
+        RZStore.shared.snapping[@"cornerCustomWidth"] = @(w);
+        RZStore.shared.snapping[@"cornerCustomHeight"] = @(h);
+        [RZStore.shared save];
+        [self refresh];
+    }
 }
 
 @end
 
 #pragma mark - Settings window
 
-@interface RZSettings : NSObject <NSWindowDelegate>
+@interface RZSettings () <NSWindowDelegate>
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) NSTabView *tabs;
 @property (nonatomic, strong) NSMutableArray<NSButton *> *triggerRadios;

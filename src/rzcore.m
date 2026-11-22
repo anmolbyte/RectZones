@@ -303,8 +303,84 @@ NSMutableDictionary *RZSnappingConfigFromConfig(NSDictionary *cfg) {
                 if (val >= 10 && val <= 90) out[key] = @(val);
             }
         }
+        NSDictionary *rawDisplays = RZConfigValue(raw, @"displays", NSDictionary.class);
+        if (rawDisplays) {
+            NSMutableDictionary *validDisplays = [NSMutableDictionary dictionary];
+            for (NSString *dID in rawDisplays) {
+                if (![dID isKindOfClass:NSString.class] || !dID.length) continue;
+                NSDictionary *dCfg = rawDisplays[dID];
+                if (![dCfg isKindOfClass:NSDictionary.class]) continue;
+                NSMutableDictionary *clean = [NSMutableDictionary dictionary];
+                for (NSString *k in @[@"top", @"bottom", @"left", @"right", @"tl", @"tr", @"bl", @"br"]) {
+                    id v = dCfg[k];
+                    if ([v isKindOfClass:NSString.class] && [(NSString *)v length] > 0) {
+                        clean[k] = v;
+                    }
+                }
+                for (NSString *k in @[@"cornerCustomWidth", @"cornerCustomHeight"]) {
+                    id v = dCfg[k];
+                    if ([v isKindOfClass:NSNumber.class]) {
+                        NSInteger val = [(NSNumber *)v integerValue];
+                        if (val >= 10 && val <= 90) clean[k] = @(val);
+                    }
+                }
+                if (clean.count > 0) {
+                    validDisplays[dID] = clean;
+                }
+            }
+            if (validDisplays.count > 0) {
+                out[@"displays"] = validDisplays;
+            }
+        }
     }
     return out;
+}
+
+NSMutableDictionary *RZSnappingConfigForDisplay(NSString *displayID,
+                                                BOOL isPortrait,
+                                                NSDictionary *snapConfig) {
+    NSDictionary *base = snapConfig ?: RZDefaultSnappingConfig();
+    NSMutableDictionary *eff = [NSMutableDictionary dictionary];
+
+    NSString *pfx = isPortrait ? @"portrait" : @"landscape";
+    eff[@"top"]    = base[[pfx stringByAppendingString:@"Top"]]    ?: (isPortrait ? @"topHalf" : @"maximize");
+    eff[@"bottom"] = base[[pfx stringByAppendingString:@"Bottom"]] ?: (isPortrait ? @"bottomHalf" : @"thirds");
+    eff[@"left"]   = base[[pfx stringByAppendingString:@"Left"]]   ?: @"leftHalf";
+    eff[@"right"]  = base[[pfx stringByAppendingString:@"Right"]]  ?: @"rightHalf";
+    eff[@"tl"]     = base[[pfx stringByAppendingString:@"TL"]]     ?: @"quarters";
+    eff[@"tr"]     = base[[pfx stringByAppendingString:@"TR"]]     ?: @"quarters";
+    eff[@"bl"]     = base[[pfx stringByAppendingString:@"BL"]]     ?: @"quarters";
+    eff[@"br"]     = base[[pfx stringByAppendingString:@"BR"]]     ?: @"quarters";
+    eff[@"cornerCustomWidth"]  = base[@"cornerCustomWidth"]  ?: @50;
+    eff[@"cornerCustomHeight"] = base[@"cornerCustomHeight"] ?: @50;
+    eff[@"isCustom"] = @NO;
+
+    if (displayID.length) {
+        NSDictionary *displays = base[@"displays"];
+        if ([displays isKindOfClass:NSDictionary.class]) {
+            NSDictionary *dCfg = displays[displayID];
+            if ([dCfg isKindOfClass:NSDictionary.class] && dCfg.count > 0) {
+                eff[@"isCustom"] = @YES;
+                for (NSString *k in @[@"top", @"bottom", @"left", @"right", @"tl", @"tr", @"bl", @"br"]) {
+                    if (dCfg[k]) eff[k] = dCfg[k];
+                }
+                if (dCfg[@"cornerCustomWidth"])  eff[@"cornerCustomWidth"] = dCfg[@"cornerCustomWidth"];
+                if (dCfg[@"cornerCustomHeight"]) eff[@"cornerCustomHeight"] = dCfg[@"cornerCustomHeight"];
+            }
+        }
+    }
+
+    // Mirror to orientation keys so legacy callers/helpers find them seamlessly
+    eff[[pfx stringByAppendingString:@"Top"]]    = eff[@"top"];
+    eff[[pfx stringByAppendingString:@"Bottom"]] = eff[@"bottom"];
+    eff[[pfx stringByAppendingString:@"Left"]]   = eff[@"left"];
+    eff[[pfx stringByAppendingString:@"Right"]]  = eff[@"right"];
+    eff[[pfx stringByAppendingString:@"TL"]]     = eff[@"tl"];
+    eff[[pfx stringByAppendingString:@"TR"]]     = eff[@"tr"];
+    eff[[pfx stringByAppendingString:@"BL"]]     = eff[@"bl"];
+    eff[[pfx stringByAppendingString:@"BR"]]     = eff[@"br"];
+
+    return eff;
 }
 
 NSMutableDictionary *RZTemplateZoneAtRatio(NSArray *zones, double rx, double ry) {
@@ -348,8 +424,8 @@ NSMutableDictionary *RZZoneForArea(NSString *area,
     if (customH < 0.10 || customH > 0.90) customH = 0.5;
 
     if ([area isEqualToString:@"top"]) {
-        NSString *action = isPortrait ? (sc[@"portraitTop"] ?: @"topHalf")
-                                      : (sc[@"landscapeTop"] ?: @"maximize");
+        NSString *action = sc[@"top"] ?: (isPortrait ? (sc[@"portraitTop"] ?: @"topHalf")
+                                                     : (sc[@"landscapeTop"] ?: @"maximize"));
         if ([action isEqualToString:@"topHalf"])       return RZZone(0, 0, 1, 0.5);
         if ([action isEqualToString:@"maximize"])      return RZZone(0, 0, 1, 1);
         if ([action isEqualToString:@"topThird"])      return RZZone(0, 0, 1, 1.0 / 3.0);
@@ -359,8 +435,8 @@ NSMutableDictionary *RZZoneForArea(NSString *area,
     }
 
     if ([area isEqualToString:@"bottom"]) {
-        NSString *action = isPortrait ? (sc[@"portraitBottom"] ?: @"bottomHalf")
-                                      : (sc[@"landscapeBottom"] ?: @"thirds");
+        NSString *action = sc[@"bottom"] ?: (isPortrait ? (sc[@"portraitBottom"] ?: @"bottomHalf")
+                                                        : (sc[@"landscapeBottom"] ?: @"thirds"));
         if ([action isEqualToString:@"bottomHalf"])      return RZZone(0, 0.5, 1, 0.5);
         if ([action isEqualToString:@"bottomThird"])     return RZZone(0, 2.0 / 3.0, 1, 1.0 / 3.0);
         if ([action isEqualToString:@"bottomTwoThirds"]) return RZZone(0, 1.0 / 3.0, 1, 2.0 / 3.0);
@@ -377,15 +453,15 @@ NSMutableDictionary *RZZoneForArea(NSString *area,
     }
 
     if ([area isEqualToString:@"left"]) {
-        NSString *action = isPortrait ? (sc[@"portraitLeft"] ?: @"leftHalf")
-                                      : (sc[@"landscapeLeft"] ?: @"leftHalf");
+        NSString *action = sc[@"left"] ?: (isPortrait ? (sc[@"portraitLeft"] ?: @"leftHalf")
+                                                      : (sc[@"landscapeLeft"] ?: @"leftHalf"));
         if ([action isEqualToString:@"template"]) return RZTemplateZoneAtRatio(templateZones, 0.0, 0.5);
         return RZZone(0, 0, 0.5, 1);
     }
 
     if ([area isEqualToString:@"right"]) {
-        NSString *action = isPortrait ? (sc[@"portraitRight"] ?: @"rightHalf")
-                                      : (sc[@"landscapeRight"] ?: @"rightHalf");
+        NSString *action = sc[@"right"] ?: (isPortrait ? (sc[@"portraitRight"] ?: @"rightHalf")
+                                                       : (sc[@"landscapeRight"] ?: @"rightHalf"));
         if ([action isEqualToString:@"template"]) return RZTemplateZoneAtRatio(templateZones, 1.0, 0.5);
         return RZZone(0.5, 0, 0.5, 1);
     }
@@ -399,7 +475,7 @@ NSMutableDictionary *RZZoneForArea(NSString *area,
     else if ([area isEqualToString:@"br"]) key = isPortrait ? @"portraitBR" : @"landscapeBR";
     if (!key) return nil;
 
-    NSString *action = sc[key] ?: sc[fallbackKey] ?: @"quarters";
+    NSString *action = sc[area] ?: sc[key] ?: sc[fallbackKey] ?: @"quarters";
 
     if ([action isEqualToString:@"topHalf"])       return RZZone(0, 0, 1, 0.5);
     if ([action isEqualToString:@"bottomHalf"])    return RZZone(0, 0.5, 1, 0.5);

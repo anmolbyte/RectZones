@@ -482,6 +482,60 @@ static void test_config(void) {
     NSDictionary *snapTopTmpl = RZSnapZoneForPointer(NSMakePoint(540, 1910), portFrame, portVis, YES, tmplSnap, threeRows);
     eqd([snapTopTmpl[@"zone"][@"h"] doubleValue], 1.0/3.0, "template mode snaps to top row of three-row template");
 
+    // Per-display snapping configuration tests
+    group("per-display snapping configuration");
+    NSDictionary *effLandDef = RZSnappingConfigForDisplay(nil, NO, nil);
+    ok(![effLandDef[@"isCustom"] boolValue], "default display has isCustom == NO");
+    ok([effLandDef[@"top"] isEqualToString:@"maximize"], "default landscape top is maximize");
+    ok([effLandDef[@"bottom"] isEqualToString:@"thirds"], "default landscape bottom is thirds");
+
+    NSDictionary *effPortDef = RZSnappingConfigForDisplay(nil, YES, nil);
+    ok(![effPortDef[@"isCustom"] boolValue], "default portrait display has isCustom == NO");
+    ok([effPortDef[@"top"] isEqualToString:@"topHalf"], "default portrait top is topHalf");
+    ok([effPortDef[@"bottom"] isEqualToString:@"bottomHalf"], "default portrait bottom is bottomHalf");
+
+    NSDictionary *cfgWithDispSnap = @{
+        @"landscapeTop": @"maximize",
+        @"displays": @{
+            @"monitor-ultrawide": @{
+                @"top": @"topHalf",
+                @"tl": @"leftHalf",
+                @"tr": @"rightHalf",
+                @"cornerCustomWidth": @30,
+                @"cornerCustomHeight": @70
+            }
+        }
+    };
+
+    // monitor-ultrawide has custom overrides
+    NSDictionary *effCustom = RZSnappingConfigForDisplay(@"monitor-ultrawide", NO, cfgWithDispSnap);
+    ok([effCustom[@"isCustom"] boolValue], "monitor-ultrawide resolves isCustom == YES");
+    ok([effCustom[@"top"] isEqualToString:@"topHalf"], "custom top override took effect (topHalf)");
+    ok([effCustom[@"tl"] isEqualToString:@"leftHalf"], "custom tl override took effect (leftHalf)");
+    ok([effCustom[@"tr"] isEqualToString:@"rightHalf"], "custom tr override took effect (rightHalf)");
+    eqi([effCustom[@"cornerCustomWidth"] integerValue], 30, "custom corner width 30%");
+    eqi([effCustom[@"cornerCustomHeight"] integerValue], 70, "custom corner height 70%");
+    ok([effCustom[@"bottom"] isEqualToString:@"thirds"], "omitted bottom key falls back to orientation default");
+
+    // Other monitor on same setup gets standard landscape default
+    NSDictionary *effOther = RZSnappingConfigForDisplay(@"monitor-other", NO, cfgWithDispSnap);
+    ok(![effOther[@"isCustom"] boolValue], "other monitor resolves isCustom == NO");
+    ok([effOther[@"top"] isEqualToString:@"maximize"], "other monitor gets default maximize");
+
+    // RZZoneForArea with per-display effective config
+    NSDictionary *zCustTop = RZZoneForArea(@"top", NO, effCustom, halvesZones, 0.5);
+    eqd([zCustTop[@"h"] doubleValue], 0.5, "per-display top snap is top half");
+    NSDictionary *zCustTL = RZZoneForArea(@"tl", NO, effCustom, halvesZones, 0.5);
+    eqd([zCustTL[@"w"] doubleValue], 0.5, "per-display TL snap is left half width");
+    eqd([zCustTL[@"h"] doubleValue], 1.0, "per-display TL snap is full height");
+
+    // Serialization & round-trip of displays dictionary in snapping
+    NSDictionary *encodedFull = RZConfigDictionary(ps, @"aaa", nil, nil, @"cmd", 0, 8, nil, cfgWithDispSnap);
+    ok(encodedFull[@"snapping"][@"displays"] != nil, "displays dictionary encoded in snapping");
+    NSDictionary *decodedFull = RZSnappingConfigFromConfig(encodedFull);
+    ok(decodedFull[@"displays"][@"monitor-ultrawide"] != nil, "displays dictionary preserved in RZSnappingConfigFromConfig");
+    ok([decodedFull[@"displays"][@"monitor-ultrawide"][@"top"] isEqualToString:@"topHalf"], "custom display top action preserved");
+
     group("zone model");
     NSArray *orig = @[RZZone(0, 0, .5, 1)];
     NSMutableArray *copy = RZCopyZones(orig);
