@@ -384,13 +384,20 @@ static void test_config(void) {
     ok([snapCfgRound[@"snapping"][@"portraitTop"] isEqualToString:@"topHalf"], "snapping preserved in config");
 
     // Decoding corrupt or custom snapping configs
-    ok(RZSnappingConfigFromConfig(nil).count == 8, "nil config gets defaults");
-    ok(RZSnappingConfigFromConfig(@{}).count == 8, "empty config gets defaults");
-    NSDictionary *customSnapIn = @{@"snapping": @{@"portraitTop": @"maximize", @"cornerCustomWidth": @35, @"cornerCustomHeight": @150}};
+    ok(RZSnappingConfigFromConfig(nil).count == 18, "nil config gets defaults");
+    ok(RZSnappingConfigFromConfig(@{}).count == 18, "empty config gets defaults");
+    NSDictionary *customSnapIn = @{@"snapping": @{@"portraitTop": @"maximize", @"portraitTL": @"topHalf", @"cornerCustomWidth": @35, @"cornerCustomHeight": @150}};
     NSDictionary *customDecoded = RZSnappingConfigFromConfig(customSnapIn);
     ok([customDecoded[@"portraitTop"] isEqualToString:@"maximize"], "custom portraitTop recovered");
+    ok([customDecoded[@"portraitTL"] isEqualToString:@"topHalf"], "custom portraitTL recovered");
     eqi([customDecoded[@"cornerCustomWidth"] integerValue], 35, "valid custom corner width recovered");
     eqi([customDecoded[@"cornerCustomHeight"] integerValue], 50, "out-of-range corner height clamped to default");
+
+    // Legacy migration check: portraitCorners -> individual corners
+    NSDictionary *legacySnap = @{@"snapping": @{@"portraitCorners": @"halves"}};
+    NSDictionary *legacyDecoded = RZSnappingConfigFromConfig(legacySnap);
+    ok([legacyDecoded[@"portraitTL"] isEqualToString:@"halves"], "legacy portraitCorners sets portraitTL");
+    ok([legacyDecoded[@"portraitBR"] isEqualToString:@"halves"], "legacy portraitCorners sets portraitBR");
 
     // Template zone ratio lookup
     NSArray *halvesZones = @[RZZone(0, 0, 0.5, 1), RZZone(0.5, 0, 0.5, 1)];
@@ -425,6 +432,28 @@ static void test_config(void) {
     ok([snapTLPort[@"kind"] isEqualToString:@"tl"], "kind is tl");
     eqd([snapTLPort[@"zone"][@"w"] doubleValue], 0.5, "corner width is 0.5");
     eqd([snapTLPort[@"zone"][@"h"] doubleValue], 0.5, "corner height is 0.5");
+
+    // Individual corner selection test: Top-Left -> Top Half, Top-Right -> Top Half
+    NSDictionary *indivCornerSnap = @{
+        @"portraitTL": @"topHalf",
+        @"portraitTR": @"topHalf",
+        @"portraitBL": @"bottomHalf",
+        @"portraitBR": @"bottomHalf"
+    };
+    NSDictionary *indivTL = RZSnapZoneForPointer(NSMakePoint(5, 1900), portFrame, portVis, YES, indivCornerSnap, halvesZones);
+    eqd([indivTL[@"zone"][@"w"] doubleValue], 1.0, "individual TL corner snaps to Top Half width");
+    eqd([indivTL[@"zone"][@"h"] doubleValue], 0.5, "individual TL corner snaps to Top Half height");
+    NSDictionary *indivBR = RZSnapZoneForPointer(NSMakePoint(1075, 5), portFrame, portVis, YES, indivCornerSnap, halvesZones);
+    eqd([indivBR[@"zone"][@"w"] doubleValue], 1.0, "individual BR corner snaps to Bottom Half width");
+    eqd([indivBR[@"zone"][@"y"] doubleValue], 0.5, "individual BR corner snaps to Bottom Half y");
+
+    // Direct RZZoneForArea lookup
+    NSDictionary *zTLHalf = RZZoneForArea(@"tl", YES, indivCornerSnap, halvesZones, 0.5);
+    eqd([zTLHalf[@"h"] doubleValue], 0.5, "RZZoneForArea returns top half for TL");
+    NSDictionary *zTRHalf = RZZoneForArea(@"tr", YES, indivCornerSnap, halvesZones, 0.5);
+    eqd([zTRHalf[@"h"] doubleValue], 0.5, "RZZoneForArea returns top half for TR");
+    NSDictionary *zBLHalf = RZZoneForArea(@"bl", YES, indivCornerSnap, halvesZones, 0.5);
+    eqd([zBLHalf[@"y"] doubleValue], 0.5, "RZZoneForArea returns bottom half for BL");
 
     // Pointer zone snapping on Landscape display (2304x1296)
     NSRect landFrame = NSMakeRect(0, 0, 2304, 1296);

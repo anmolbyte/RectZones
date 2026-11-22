@@ -158,6 +158,14 @@ NSMutableDictionary *RZSnappingConfigFromConfig(NSDictionary *cfg);
 // Finds the zone in a template that covers or is closest to normalized ratio (rx, ry).
 NSMutableDictionary *RZTemplateZoneAtRatio(NSArray *zones, double rx, double ry);
 
+// Resolves the normalized zone (0-1) for a specific screen area (tl, tr, bl, br, top, bottom, left, right).
+// pointerRatioX (0-1) is used when bottom thirds are active (pass 0.5 if not from mouse position).
+NSMutableDictionary *RZZoneForArea(NSString *area,
+                                   BOOL isPortrait,
+                                   NSDictionary *snapConfig,
+                                   NSArray *templateZones,
+                                   double pointerRatioX);
+
 // Resolves edge & corner snapping for a dragged window.
 // Returns a dictionary with keys @"zone" (NSDictionary) and @"kind" (NSString),
 // or nil if the pointer is not within any snap threshold.

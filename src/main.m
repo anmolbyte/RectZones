@@ -1232,6 +1232,15 @@ static OSStatus RZHotKeyHandler(EventHandlerCallRef next, EventRef event, void *
     return noErr;
 }
 
+#pragma mark - Flipped container view
+
+@interface RZFlippedView : NSView
+@end
+
+@implementation RZFlippedView
+- (BOOL)isFlipped { return YES; }
+@end
+
 #pragma mark - Template editor
 
 @interface RZEditorCanvas : NSView
@@ -1435,16 +1444,18 @@ static RZApp *gApp;
     NSSize vfs = NSScreen.screens.firstObject.visibleFrame.size;
     CGFloat ch0 = (W0 - 2 * pad0) * (vfs.height / MAX(vfs.width, 1));
     NSRect frame = NSMakeRect(0, 0, W0, ch0 + 154);
-    NSView *c = [[NSView alloc] initWithFrame:frame];
+    NSView *c = [[RZFlippedView alloc] initWithFrame:frame];
+    c.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
     CGFloat W = frame.size.width, pad = 12;
 
-    self.popup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(pad, frame.size.height - 42, 180, 26) pullsDown:NO];
+    CGFloat y = 12;
+    self.popup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(pad, y, 180, 26) pullsDown:NO];
     self.popup.target = self;
     self.popup.action = @selector(templatePicked);
     [c addSubview:self.popup];
 
-    self.nameField = [[NSTextField alloc] initWithFrame:NSMakeRect(pad + 188, frame.size.height - 41, 170, 24)];
+    self.nameField = [[NSTextField alloc] initWithFrame:NSMakeRect(pad + 188, y + 1, 170, 24)];
     self.nameField.placeholderString = @"Template name";
     [c addSubview:self.nameField];
 
@@ -1455,7 +1466,7 @@ static RZApp *gApp;
         NSButton *b = [self button:def[0] action:NSSelectorFromString(def[1])];
         [b sizeToFit];
         NSRect bf = b.frame;
-        bf.origin = NSMakePoint(bx, frame.size.height - 43);
+        bf.origin = NSMakePoint(bx, y - 1);
         b.frame = bf;
         [c addSubview:b];
         bx += bf.size.width + 6;
@@ -1465,12 +1476,12 @@ static RZApp *gApp;
     NSSize vf = NSScreen.screens.firstObject.visibleFrame.size;
     CGFloat cw = W - 2 * pad;
     CGFloat ch = cw * (vf.height / MAX(vf.width, 1));
-    self.canvas = [[RZEditorCanvas alloc] initWithFrame:NSMakeRect(pad, frame.size.height - 54 - ch, cw, ch)];
+    self.canvas = [[RZEditorCanvas alloc] initWithFrame:NSMakeRect(pad, y + 36, cw, ch)];
     self.canvas.zones = [NSMutableArray array];
     self.canvas.selectedZone = -1;
     [c addSubview:self.canvas];
 
-    CGFloat by = frame.size.height - 54 - ch - 36;
+    CGFloat by = y + 36 + ch + 12;
     CGFloat bx2 = pad;
     for (NSArray *def in @[@[@"+ Zone", NSStringFromSelector(@selector(addZone))],
                            @[@"Delete Zone", NSStringFromSelector(@selector(removeZone))]]) {
@@ -1550,7 +1561,7 @@ static RZApp *gApp;
     NSTextField *help = [NSTextField wrappingLabelWithString:
         @"Drag zone: move · drag edge/corner: resize · click: select · delete key: remove zone. "
         @"Saving makes the template active; hold the trigger key while dragging a window to show zones. Sweep across zones to select several — release the key before dropping to cancel."];
-    help.frame = NSMakeRect(pad, 8, W - 2 * pad, by - 14);
+    help.frame = NSMakeRect(pad, by + 34, W - 2 * pad, 36);
     help.font = [NSFont systemFontOfSize:11];
     help.textColor = NSColor.secondaryLabelColor;
     [c addSubview:help];
@@ -1865,17 +1876,8 @@ static RZApp *gApp;
 
 - (void)build {
     NSArray *actions = RZActions();
-    CGFloat rowH = 30, pad = 14;
-    CGFloat h = pad * 2 + rowH * actions.count + 46;
-    const CGFloat width = 560;
-    NSRect frame = NSMakeRect(0, 0, width, h);
-    NSView *c = [[NSView alloc] initWithFrame:frame];
-
-    // One block, four columns, centred as a unit. The x positions used to be
-    // written out per control, which left the content ending 42 pt from the right
-    // edge but starting 14 pt from the left — a third of the margin on one side.
-    // Deriving them means the block cannot drift out of alignment again, and the
-    // intro text below shares the same left and right edges as the rows.
+    CGFloat rowH = 30;
+    const CGFloat width = 840;
     const CGFloat labelW = 278, miniW = 36, comboW = 140, clearW = 32;
     const CGFloat labelToMini = 4, miniToCombo = 8, comboToClear = 6;
     const CGFloat contentW = labelW + labelToMini + miniW + miniToCombo
@@ -1885,15 +1887,20 @@ static RZApp *gApp;
     const CGFloat comboX  = miniX + miniW + miniToCombo;
     const CGFloat clearX  = comboX + comboW + comboToClear;
 
+    NSView *c = [[RZFlippedView alloc] initWithFrame:NSMakeRect(0, 0, width, 520)];
+    c.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+
+    CGFloat y = 20;
+
     NSTextField *info = [NSTextField wrappingLabelWithString:
         @"Click a shortcut button, then press your key combo (⎋ to cancel). "
         @"Cycling: pressing the same combo again moves the window to the next cell of that grid."];
     info.font = [NSFont systemFontOfSize:11];
     info.textColor = NSColor.secondaryLabelColor;
-    info.frame = NSMakeRect(left, h - 40, contentW, 30);
+    info.frame = NSMakeRect(left, y, contentW, 30);
     [c addSubview:info];
+    y += 38;
 
-    CGFloat y = h - 52 - rowH;
     for (NSArray *a in actions) {
         NSString *aid = a[0];
         NSTextField *label = [NSTextField labelWithString:a[1]];
@@ -1938,7 +1945,7 @@ static RZApp *gApp;
         clear.identifier = aid;
         [c addSubview:clear];
 
-        y -= rowH;
+        y += rowH;
     }
     self.view = c;
 }
@@ -2020,19 +2027,20 @@ static RZApp *gApp;
 }
 
 - (void)build {
-    const CGFloat width = 840, height = 480;
+    const CGFloat width = 840;
     const CGFloat contentW = 560;
     const CGFloat left = round((width - contentW) / 2);
 
-    NSView *c = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
+    NSView *c = [[RZFlippedView alloc] initWithFrame:NSMakeRect(0, 0, width, 520)];
+    c.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
-    CGFloat y = height - 36;
+    CGFloat y = 20;
 
     NSTextField *title = [NSTextField labelWithString:@"Default Templates by Orientation"];
     title.font = [NSFont boldSystemFontOfSize:13];
     title.frame = NSMakeRect(left, y, contentW, 20);
     [c addSubview:title];
-    y -= 22;
+    y += 24;
 
     NSTextField *desc = [NSTextField wrappingLabelWithString:
         @"Connected monitors automatically use these templates by default based on their orientation."];
@@ -2040,7 +2048,7 @@ static RZApp *gApp;
     desc.textColor = NSColor.secondaryLabelColor;
     desc.frame = NSMakeRect(left, y, contentW, 28);
     [c addSubview:desc];
-    y -= 34;
+    y += 34;
 
     NSTextField *lLabel = [NSTextField labelWithString:@"Landscape displays:"];
     lLabel.font = [NSFont systemFontOfSize:12];
@@ -2051,7 +2059,7 @@ static RZApp *gApp;
     self.landscapePopup.target = self;
     self.landscapePopup.action = @selector(landscapeDefaultChanged:);
     [c addSubview:self.landscapePopup];
-    y -= 32;
+    y += 34;
 
     NSTextField *pLabel = [NSTextField labelWithString:@"Portrait displays:"];
     pLabel.font = [NSFont systemFontOfSize:12];
@@ -2062,18 +2070,18 @@ static RZApp *gApp;
     self.portraitPopup.target = self;
     self.portraitPopup.action = @selector(portraitDefaultChanged:);
     [c addSubview:self.portraitPopup];
-    y -= 38;
+    y += 38;
 
     NSBox *sep = [[NSBox alloc] initWithFrame:NSMakeRect(left, y, contentW, 1)];
     sep.boxType = NSBoxSeparator;
     [c addSubview:sep];
-    y -= 26;
+    y += 20;
 
     NSTextField *mTitle = [NSTextField labelWithString:@"Connected Monitors (Custom Sizing)"];
     mTitle.font = [NSFont boldSystemFontOfSize:13];
     mTitle.frame = NSMakeRect(left, y, contentW, 20);
     [c addSubview:mTitle];
-    y -= 22;
+    y += 24;
 
     NSTextField *mDesc = [NSTextField wrappingLabelWithString:
         @"Assign custom snap sizings to specific monitors. RectZones remembers these per-monitor settings across reconnects and port changes."];
@@ -2081,10 +2089,9 @@ static RZApp *gApp;
     mDesc.textColor = NSColor.secondaryLabelColor;
     mDesc.frame = NSMakeRect(left, y, contentW, 28);
     [c addSubview:mDesc];
-    y -= 36;
+    y += 34;
 
-    CGFloat containerH = MAX(60, y - 16);
-    self.monitorsContainer = [[NSView alloc] initWithFrame:NSMakeRect(left, 16, contentW, containerH)];
+    self.monitorsContainer = [[RZFlippedView alloc] initWithFrame:NSMakeRect(left, y, contentW, 240)];
     [c addSubview:self.monitorsContainer];
 
     self.view = c;
@@ -2129,14 +2136,14 @@ static RZApp *gApp;
         NSTextField *none = [NSTextField labelWithString:@"No displays detected."];
         none.font = [NSFont systemFontOfSize:12];
         none.textColor = NSColor.secondaryLabelColor;
-        none.frame = NSMakeRect(0, self.monitorsContainer.frame.size.height - 30, 200, 20);
+        none.frame = NSMakeRect(0, 10, 200, 20);
         [self.monitorsContainer addSubview:none];
         return;
     }
 
     CGFloat contentW = self.monitorsContainer.frame.size.width;
     CGFloat rowH = 48;
-    CGFloat curY = self.monitorsContainer.frame.size.height - rowH;
+    CGFloat curY = 0;
 
     for (NSUInteger i = 0; i < screens.count; i++) {
         NSScreen *s = screens[i];
@@ -2149,7 +2156,7 @@ static RZApp *gApp;
 
         NSTextField *icon = [NSTextField labelWithString:@"🖥"];
         icon.font = [NSFont systemFontOfSize:18];
-        icon.frame = NSMakeRect(0, curY + 10, 26, 26);
+        icon.frame = NSMakeRect(0, curY + 6, 26, 26);
         [self.monitorsContainer addSubview:icon];
 
         NSString *orientStr = isPortrait ? @"Portrait" : @"Landscape";
@@ -2159,16 +2166,16 @@ static RZApp *gApp;
 
         NSTextField *nLabel = [NSTextField labelWithString:dName];
         nLabel.font = [NSFont boldSystemFontOfSize:12];
-        nLabel.frame = NSMakeRect(30, curY + 22, 250, 18);
+        nLabel.frame = NSMakeRect(30, curY + 2, 250, 18);
         [self.monitorsContainer addSubview:nLabel];
 
         NSTextField *dLabel = [NSTextField labelWithString:det];
         dLabel.font = [NSFont systemFontOfSize:10];
         dLabel.textColor = NSColor.secondaryLabelColor;
-        dLabel.frame = NSMakeRect(30, curY + 4, 250, 16);
+        dLabel.frame = NSMakeRect(30, curY + 20, 250, 16);
         [self.monitorsContainer addSubview:dLabel];
 
-        NSPopUpButton *mp = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(286, curY + 10, contentW - 286, 26) pullsDown:NO];
+        NSPopUpButton *mp = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(286, curY + 6, contentW - 286, 26) pullsDown:NO];
         mp.tag = (NSInteger)i;
         mp.target = self;
         mp.action = @selector(monitorPopupChanged:);
@@ -2194,8 +2201,7 @@ static RZApp *gApp;
         [self.monitorsContainer addSubview:mp];
         [self.monitorPopups addObject:mp];
 
-        curY -= rowH;
-        if (curY < 0) break;
+        curY += rowH;
     }
 }
 
@@ -2249,16 +2255,215 @@ static RZApp *gApp;
 
 #pragma mark - Snapping UI
 
+@interface RZInteractiveScreenView : RZFlippedView
+@property (nonatomic) BOOL isPortrait;
+@property (nonatomic, copy) NSString *selectedArea;
+@property (nonatomic, copy) void (^onAreaSelected)(NSString *area);
+@property (nonatomic, strong) NSDictionary *snapping;
+@property (nonatomic, strong) NSArray *templateZones;
+@end
+
+@implementation RZInteractiveScreenView
+
+- (NSRect)bezelRect {
+    if (self.isPortrait) {
+        return NSMakeRect(floor(NSMidX(self.bounds) - 75), 14, 150, 240);
+    } else {
+        return NSMakeRect(floor(NSMidX(self.bounds) - 120), 22, 240, 150);
+    }
+}
+
+- (NSRect)screenRectForBezel:(NSRect)b {
+    return NSInsetRect(b, 7, 7);
+}
+
+- (NSDictionary<NSString *, NSValue *> *)hotspotCenters {
+    NSRect sr = [self screenRectForBezel:[self bezelRect]];
+    CGFloat padX = 14.0;
+    CGFloat padY = 14.0;
+    return @{
+        @"tl":     [NSValue valueWithPoint:NSMakePoint(NSMinX(sr) + padX, NSMinY(sr) + padY)],
+        @"top":    [NSValue valueWithPoint:NSMakePoint(NSMidX(sr),        NSMinY(sr) + padY)],
+        @"tr":     [NSValue valueWithPoint:NSMakePoint(NSMaxX(sr) - padX, NSMinY(sr) + padY)],
+        @"left":   [NSValue valueWithPoint:NSMakePoint(NSMinX(sr) + padX, NSMidY(sr))],
+        @"right":  [NSValue valueWithPoint:NSMakePoint(NSMaxX(sr) - padX, NSMidY(sr))],
+        @"bl":     [NSValue valueWithPoint:NSMakePoint(NSMinX(sr) + padX, NSMaxY(sr) - padY)],
+        @"bottom": [NSValue valueWithPoint:NSMakePoint(NSMidX(sr),        NSMaxY(sr) - padY)],
+        @"br":     [NSValue valueWithPoint:NSMakePoint(NSMaxX(sr) - padX, NSMaxY(sr) - padY)]
+    };
+}
+
+- (void)resetCursorRects {
+    [super resetCursorRects];
+    [self addCursorRect:self.bounds cursor:NSCursor.pointingHandCursor];
+}
+
+- (void)drawRect:(NSRect)dirtyRect {
+    NSRect bRect = [self bezelRect];
+    NSRect sRect = [self screenRectForBezel:bRect];
+
+    // Stand neck & base
+    NSRect neckRect, baseRect;
+    if (self.isPortrait) {
+        neckRect = NSMakeRect(floor(NSMidX(self.bounds) - 12), NSMaxY(bRect), 24, 24);
+        baseRect = NSMakeRect(floor(NSMidX(self.bounds) - 45), NSMaxY(neckRect) - 2, 90, 8);
+    } else {
+        neckRect = NSMakeRect(floor(NSMidX(self.bounds) - 12), NSMaxY(bRect), 24, 28);
+        baseRect = NSMakeRect(floor(NSMidX(self.bounds) - 45), NSMaxY(neckRect) - 2, 90, 8);
+    }
+
+    NSBezierPath *neckPath = [NSBezierPath bezierPathWithRoundedRect:neckRect xRadius:2 yRadius:2];
+    [[NSColor colorWithCalibratedWhite:0.42 alpha:1.0] setFill];
+    [neckPath fill];
+
+    NSBezierPath *basePath = [NSBezierPath bezierPathWithRoundedRect:baseRect xRadius:4 yRadius:4];
+    [[NSColor colorWithCalibratedWhite:0.35 alpha:1.0] setFill];
+    [basePath fill];
+
+    // Bezel
+    NSBezierPath *bezelPath = [NSBezierPath bezierPathWithRoundedRect:bRect xRadius:8 yRadius:8];
+    [[NSColor colorWithCalibratedWhite:0.18 alpha:1.0] setFill];
+    [bezelPath fill];
+    [[NSColor colorWithCalibratedWhite:0.32 alpha:1.0] setStroke];
+    bezelPath.lineWidth = 1.5;
+    [bezelPath stroke];
+
+    // Inner screen
+    NSBezierPath *screenPath = [NSBezierPath bezierPathWithRoundedRect:sRect xRadius:4 yRadius:4];
+    [[NSColor colorWithCalibratedWhite:0.07 alpha:1.0] setFill];
+    [screenPath fill];
+    [[NSColor colorWithCalibratedWhite:0.22 alpha:1.0] setStroke];
+    screenPath.lineWidth = 1.0;
+    [screenPath stroke];
+
+    // Menu bar strip at top of screen
+    NSRect mbRect = NSMakeRect(sRect.origin.x + 1, sRect.origin.y + 1, sRect.size.width - 2, 5);
+    [[NSColor colorWithCalibratedWhite:0.25 alpha:0.8] setFill];
+    NSRectFill(mbRect);
+
+    // Footprint preview of selected area
+    if (self.selectedArea.length) {
+        NSDictionary *z = RZZoneForArea(self.selectedArea, self.isPortrait, self.snapping, self.templateZones, 0.5);
+        if (z) {
+            double zx = [z[@"x"] doubleValue];
+            double zy = [z[@"y"] doubleValue];
+            double zw = [z[@"w"] doubleValue];
+            double zh = [z[@"h"] doubleValue];
+            NSRect fp = NSMakeRect(sRect.origin.x + zx * sRect.size.width,
+                                   sRect.origin.y + zy * sRect.size.height,
+                                   zw * sRect.size.width,
+                                   zh * sRect.size.height);
+            fp = NSInsetRect(fp, 1.0, 1.0);
+            if (fp.size.width > 2 && fp.size.height > 2) {
+                NSBezierPath *fpPath = [NSBezierPath bezierPathWithRoundedRect:fp xRadius:3 yRadius:3];
+                [[NSColor.controlAccentColor colorWithAlphaComponent:0.42] setFill];
+                [fpPath fill];
+                [NSColor.controlAccentColor setStroke];
+                fpPath.lineWidth = 1.5;
+                [fpPath stroke];
+            }
+        }
+    }
+
+    // Hotspot badges
+    NSDictionary<NSString *, NSValue *> *centers = [self hotspotCenters];
+    NSDictionary *symbols = @{
+        @"tl": @"↖", @"top": @"↑", @"tr": @"↗",
+        @"left": @"←",             @"right": @"→",
+        @"bl": @"↙", @"bottom": @"↓", @"br": @"↘"
+    };
+
+    for (NSString *aid in @[@"tl", @"top", @"tr", @"left", @"right", @"bl", @"bottom", @"br"]) {
+        NSPoint cp = [centers[aid] pointValue];
+        BOOL isSel = [self.selectedArea isEqualToString:aid];
+        NSRect hr = NSMakeRect(cp.x - 10, cp.y - 10, 20, 20);
+        NSBezierPath *hp = [NSBezierPath bezierPathWithOvalInRect:hr];
+
+        if (isSel) {
+            [NSColor.controlAccentColor setFill];
+            [hp fill];
+            [NSColor.whiteColor setStroke];
+            hp.lineWidth = 1.5;
+            [hp stroke];
+        } else {
+            [[NSColor colorWithCalibratedWhite:0.20 alpha:0.92] setFill];
+            [hp fill];
+            [[NSColor colorWithCalibratedWhite:0.55 alpha:0.75] setStroke];
+            hp.lineWidth = 1.0;
+            [hp stroke];
+        }
+
+        NSString *sym = symbols[aid];
+        NSColor *textColor = isSel ? NSColor.whiteColor : [NSColor colorWithCalibratedWhite:0.90 alpha:1.0];
+        NSDictionary *attrs = @{
+            NSFontAttributeName: [NSFont systemFontOfSize:11 weight:NSFontWeightBold],
+            NSForegroundColorAttributeName: textColor
+        };
+        NSSize ts = [sym sizeWithAttributes:attrs];
+        [sym drawAtPoint:NSMakePoint(cp.x - ts.width / 2.0, cp.y - ts.height / 2.0 - 0.5) withAttributes:attrs];
+    }
+}
+
+- (void)mouseDown:(NSEvent *)event {
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    NSDictionary<NSString *, NSValue *> *centers = [self hotspotCenters];
+    NSString *clickedArea = nil;
+
+    for (NSString *aid in centers) {
+        NSPoint cp = [centers[aid] pointValue];
+        if (hypot(p.x - cp.x, p.y - cp.y) <= 13.0) {
+            clickedArea = aid;
+            break;
+        }
+    }
+
+    NSRect sr = [self screenRectForBezel:[self bezelRect]];
+    if (!clickedArea && NSPointInRect(p, sr)) {
+        double nx = (p.x - sr.origin.x) / sr.size.width;
+        double ny = (p.y - sr.origin.y) / sr.size.height;
+        BOOL isL = (nx < 0.35);
+        BOOL isR = (nx > 0.65);
+        BOOL isT = (ny < 0.35);
+        BOOL isB = (ny > 0.65);
+
+        if (isT && isL)      clickedArea = @"tl";
+        else if (isT && isR) clickedArea = @"tr";
+        else if (isB && isL) clickedArea = @"bl";
+        else if (isB && isR) clickedArea = @"br";
+        else if (isT)        clickedArea = @"top";
+        else if (isB)        clickedArea = @"bottom";
+        else if (isL)        clickedArea = @"left";
+        else if (isR)        clickedArea = @"right";
+        else                 clickedArea = @"top";
+    }
+
+    if (clickedArea) {
+        self.selectedArea = clickedArea;
+        [self setNeedsDisplay:YES];
+        if (self.onAreaSelected) {
+            self.onAreaSelected(clickedArea);
+        }
+    }
+}
+
+@end
+
 @interface RZSnappingUI : NSObject
 @property (nonatomic, strong) NSView *view;
-@property (nonatomic, strong) NSPopUpButton *portraitTopPopup;
-@property (nonatomic, strong) NSPopUpButton *portraitBottomPopup;
-@property (nonatomic, strong) NSPopUpButton *portraitCornersPopup;
-@property (nonatomic, strong) NSPopUpButton *landscapeTopPopup;
-@property (nonatomic, strong) NSPopUpButton *landscapeBottomPopup;
-@property (nonatomic, strong) NSPopUpButton *landscapeCornersPopup;
+@property (nonatomic, strong) NSSegmentedControl *orientControl;
+@property (nonatomic, strong) RZInteractiveScreenView *screenView;
+@property (nonatomic, strong) NSTextField *statusLabel;
+@property (nonatomic, strong) NSPopUpButton *cornerTLPopup;
+@property (nonatomic, strong) NSPopUpButton *cornerTRPopup;
+@property (nonatomic, strong) NSPopUpButton *cornerBLPopup;
+@property (nonatomic, strong) NSPopUpButton *cornerBRPopup;
+@property (nonatomic, strong) NSPopUpButton *edgeTopPopup;
+@property (nonatomic, strong) NSPopUpButton *edgeBottomPopup;
+@property (nonatomic, strong) NSPopUpButton *edgeLeftPopup;
+@property (nonatomic, strong) NSPopUpButton *edgeRightPopup;
 @property (nonatomic, strong) NSTextField *cornerWField;
 @property (nonatomic, strong) NSTextField *cornerHField;
+@property (nonatomic) BOOL isPortrait;
 + (instancetype)shared;
 - (NSView *)viewRefreshed;
 - (void)refresh;
@@ -2292,169 +2497,260 @@ static void RZPopulatePopup(NSPopUpButton *btn, NSArray<NSArray<NSString *> *> *
     [btn selectItemAtIndex:selIdx];
 }
 
-- (void)build {
-    CGFloat width = 560, height = 390;
-    CGFloat pad = 24;
-    CGFloat contentW = width - 2 * pad;
-    NSView *c = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
+static NSArray<NSArray<NSString *> *> *RZCornerOptions(void) {
+    return @[
+        @[@"Quarters (1/2 × 1/2)", @"quarters"],
+        @[@"Top Half", @"topHalf"],
+        @[@"Bottom Half", @"bottomHalf"],
+        @[@"Left Half", @"leftHalf"],
+        @[@"Right Half", @"rightHalf"],
+        @[@"Maximize (Full Screen)", @"maximize"],
+        @[@"Top & Bottom Halves", @"halves"],
+        @[@"Follow Active Template", @"template"],
+        @[@"Custom Size…", @"custom"]
+    ];
+}
 
-    CGFloat y = height - 32;
+static NSArray<NSArray<NSString *> *> *RZTopEdgeOptions(BOOL isPortrait) {
+    if (isPortrait) {
+        return @[
+            @[@"Top Half (Default)", @"topHalf"],
+            @[@"Maximize (Full Screen)", @"maximize"],
+            @[@"Top Third (1/3)", @"topThird"],
+            @[@"Top Two-Thirds (2/3)", @"topTwoThirds"],
+            @[@"Follow Active Template", @"template"]
+        ];
+    } else {
+        return @[
+            @[@"Maximize (Default)", @"maximize"],
+            @[@"Top Half", @"topHalf"],
+            @[@"Follow Active Template", @"template"]
+        ];
+    }
+}
+
+static NSArray<NSArray<NSString *> *> *RZBottomEdgeOptions(BOOL isPortrait) {
+    if (isPortrait) {
+        return @[
+            @[@"Bottom Half (Default)", @"bottomHalf"],
+            @[@"Horizontal Thirds (Default)", @"thirds"],
+            @[@"Bottom Third (1/3)", @"bottomThird"],
+            @[@"Bottom Two-Thirds (2/3)", @"bottomTwoThirds"],
+            @[@"Follow Active Template", @"template"]
+        ];
+    } else {
+        return @[
+            @[@"Horizontal Thirds (Default)", @"thirds"],
+            @[@"Bottom Half", @"bottomHalf"],
+            @[@"Follow Active Template", @"template"]
+        ];
+    }
+}
+
+static NSArray<NSArray<NSString *> *> *RZLeftEdgeOptions(void) {
+    return @[
+        @[@"Left Half (Default)", @"leftHalf"],
+        @[@"Follow Active Template", @"template"]
+    ];
+}
+
+static NSArray<NSArray<NSString *> *> *RZRightEdgeOptions(void) {
+    return @[
+        @[@"Right Half (Default)", @"rightHalf"],
+        @[@"Follow Active Template", @"template"]
+    ];
+}
+
+- (void)build {
+    const CGFloat width = 840;
+    NSView *c = [[RZFlippedView alloc] initWithFrame:NSMakeRect(0, 0, width, 520)];
+    c.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+
+    CGFloat padX = 24;
+    CGFloat y = 18;
 
     NSTextField *title = [NSTextField labelWithString:@"Window Snapping (Edge & Corner Dragging)"];
     title.font = [NSFont boldSystemFontOfSize:13];
-    title.frame = NSMakeRect(pad, y, contentW, 20);
+    title.frame = NSMakeRect(padX, y, width - 2 * padX, 20);
     [c addSubview:title];
-    y -= 20;
+    y += 22;
 
     NSTextField *desc = [NSTextField wrappingLabelWithString:
-        @"Configure snap actions when dragging windows to screen edges or corners without holding the trigger key."];
+        @"Configure snap actions when dragging windows to screen edges or corners without holding the trigger key. "
+        @"Click any edge or corner on the preview screen to inspect its footprint."];
     desc.font = [NSFont systemFontOfSize:11];
     desc.textColor = NSColor.secondaryLabelColor;
-    desc.frame = NSMakeRect(pad, y, contentW, 28);
+    desc.frame = NSMakeRect(padX, y, width - 2 * padX, 28);
     [c addSubview:desc];
-    y -= 32;
+    y += 32;
 
-    // Portrait Section
-    NSTextField *pHeader = [NSTextField labelWithString:@"Portrait Displays (Vertical)"];
-    pHeader.font = [NSFont boldSystemFontOfSize:12];
-    pHeader.frame = NSMakeRect(pad, y, contentW, 18);
-    [c addSubview:pHeader];
-    y -= 26;
+    // Orientation switcher
+    self.orientControl = [NSSegmentedControl segmentedControlWithLabels:@[@"🖥  Landscape Displays", @"📱  Portrait Displays"]
+                                                           trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                                 target:self
+                                                                 action:@selector(orientationChanged:)];
+    self.orientControl.frame = NSMakeRect(padX, y, 320, 26);
+    self.orientControl.selectedSegment = 0;
+    [c addSubview:self.orientControl];
+    y += 36;
 
-    CGFloat labelW = 140;
-    CGFloat popW = 280;
-    CGFloat rowH = 28;
+    CGFloat contentTopY = y;
 
-    NSTextField *ptLabel = [NSTextField labelWithString:@"Top edge slam:"];
-    ptLabel.font = [NSFont systemFontOfSize:12];
-    ptLabel.frame = NSMakeRect(pad + 10, y + 2, labelW, 18);
-    [c addSubview:ptLabel];
+    // LEFT COLUMN: Interactive Screen View
+    self.screenView = [[RZInteractiveScreenView alloc] initWithFrame:NSMakeRect(padX, contentTopY, 320, 310)];
+    __weak typeof(self) ws = self;
+    self.screenView.onAreaSelected = ^(NSString *area) {
+        [ws selectArea:area];
+    };
+    [c addSubview:self.screenView];
 
-    self.portraitTopPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(pad + 10 + labelW, y, popW, 24) pullsDown:NO];
-    self.portraitTopPopup.target = self;
-    self.portraitTopPopup.action = @selector(snapSettingChanged:);
-    [c addSubview:self.portraitTopPopup];
-    y -= rowH;
+    self.statusLabel = [NSTextField labelWithString:@""];
+    self.statusLabel.font = [NSFont boldSystemFontOfSize:11];
+    self.statusLabel.textColor = NSColor.controlAccentColor;
+    self.statusLabel.frame = NSMakeRect(padX, contentTopY + 314, 320, 20);
+    self.statusLabel.alignment = NSTextAlignmentCenter;
+    [c addSubview:self.statusLabel];
 
-    NSTextField *pbLabel = [NSTextField labelWithString:@"Bottom edge slam:"];
-    pbLabel.font = [NSFont systemFontOfSize:12];
-    pbLabel.frame = NSMakeRect(pad + 10, y + 2, labelW, 18);
-    [c addSubview:pbLabel];
+    // RIGHT COLUMN: Snapping Controls
+    CGFloat rcX = padX + 335; // 24 + 335 = 359
+    CGFloat rcW = width - rcX - padX; // 840 - 359 - 24 = 457 pt
+    CGFloat curY = contentTopY;
 
-    self.portraitBottomPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(pad + 10 + labelW, y, popW, 24) pullsDown:NO];
-    self.portraitBottomPopup.target = self;
-    self.portraitBottomPopup.action = @selector(snapSettingChanged:);
-    [c addSubview:self.portraitBottomPopup];
-    y -= rowH;
+    NSTextField *cHeader = [NSTextField labelWithString:@"Corners (Individual Customization)"];
+    cHeader.font = [NSFont boldSystemFontOfSize:12];
+    cHeader.frame = NSMakeRect(rcX, curY, rcW, 18);
+    [c addSubview:cHeader];
+    curY += 22;
 
-    NSTextField *pcLabel = [NSTextField labelWithString:@"Corners:"];
-    pcLabel.font = [NSFont systemFontOfSize:12];
-    pcLabel.frame = NSMakeRect(pad + 10, y + 2, labelW, 18);
-    [c addSubview:pcLabel];
+    CGFloat labelW = 145;
+    CGFloat popW = rcW - labelW;
+    CGFloat rowH = 26;
 
-    self.portraitCornersPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(pad + 10 + labelW, y, popW, 24) pullsDown:NO];
-    self.portraitCornersPopup.target = self;
-    self.portraitCornersPopup.action = @selector(snapSettingChanged:);
-    [c addSubview:self.portraitCornersPopup];
-    y -= (rowH + 6);
+    // 4 Corner Popups
+    NSArray *cDefs = @[
+        @[@"Top-Left (↖):", @"tl"],
+        @[@"Top-Right (↗):", @"tr"],
+        @[@"Bottom-Left (↙):", @"bl"],
+        @[@"Bottom-Right (↘):", @"br"]
+    ];
+    NSMutableArray<NSPopUpButton *> *cPopups = [NSMutableArray array];
+    for (NSArray *def in cDefs) {
+        NSTextField *lbl = [NSTextField labelWithString:def[0]];
+        lbl.font = [NSFont systemFontOfSize:12];
+        lbl.frame = NSMakeRect(rcX, curY + 2, labelW, 18);
+        [c addSubview:lbl];
 
-    NSBox *sep1 = [[NSBox alloc] initWithFrame:NSMakeRect(pad, y, contentW, 1)];
+        NSPopUpButton *pop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(rcX + labelW, curY, popW, 24) pullsDown:NO];
+        pop.identifier = def[1];
+        pop.target = self;
+        pop.action = @selector(popupChanged:);
+        [c addSubview:pop];
+        [cPopups addObject:pop];
+        curY += rowH;
+    }
+    self.cornerTLPopup = cPopups[0];
+    self.cornerTRPopup = cPopups[1];
+    self.cornerBLPopup = cPopups[2];
+    self.cornerBRPopup = cPopups[3];
+
+    curY += 6;
+    NSBox *sep1 = [[NSBox alloc] initWithFrame:NSMakeRect(rcX, curY, rcW, 1)];
     sep1.boxType = NSBoxSeparator;
     [c addSubview:sep1];
-    y -= 22;
+    curY += 10;
 
-    // Landscape Section
-    NSTextField *lHeader = [NSTextField labelWithString:@"Landscape Displays"];
-    lHeader.font = [NSFont boldSystemFontOfSize:12];
-    lHeader.frame = NSMakeRect(pad, y, contentW, 18);
-    [c addSubview:lHeader];
-    y -= 26;
+    NSTextField *eHeader = [NSTextField labelWithString:@"Edges"];
+    eHeader.font = [NSFont boldSystemFontOfSize:12];
+    eHeader.frame = NSMakeRect(rcX, curY, rcW, 18);
+    [c addSubview:eHeader];
+    curY += 22;
 
-    NSTextField *ltLabel = [NSTextField labelWithString:@"Top edge slam:"];
-    ltLabel.font = [NSFont systemFontOfSize:12];
-    ltLabel.frame = NSMakeRect(pad + 10, y + 2, labelW, 18);
-    [c addSubview:ltLabel];
+    // 4 Edge Popups
+    NSArray *eDefs = @[
+        @[@"Top Edge (↑):", @"top"],
+        @[@"Bottom Edge (↓):", @"bottom"],
+        @[@"Left Edge (←):", @"left"],
+        @[@"Right Edge (→):", @"right"]
+    ];
+    NSMutableArray<NSPopUpButton *> *ePopups = [NSMutableArray array];
+    for (NSArray *def in eDefs) {
+        NSTextField *lbl = [NSTextField labelWithString:def[0]];
+        lbl.font = [NSFont systemFontOfSize:12];
+        lbl.frame = NSMakeRect(rcX, curY + 2, labelW, 18);
+        [c addSubview:lbl];
 
-    self.landscapeTopPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(pad + 10 + labelW, y, popW, 24) pullsDown:NO];
-    self.landscapeTopPopup.target = self;
-    self.landscapeTopPopup.action = @selector(snapSettingChanged:);
-    [c addSubview:self.landscapeTopPopup];
-    y -= rowH;
+        NSPopUpButton *pop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(rcX + labelW, curY, popW, 24) pullsDown:NO];
+        pop.identifier = def[1];
+        pop.target = self;
+        pop.action = @selector(popupChanged:);
+        [c addSubview:pop];
+        [ePopups addObject:pop];
+        curY += rowH;
+    }
+    self.edgeTopPopup = ePopups[0];
+    self.edgeBottomPopup = ePopups[1];
+    self.edgeLeftPopup = ePopups[2];
+    self.edgeRightPopup = ePopups[3];
 
-    NSTextField *lbLabel = [NSTextField labelWithString:@"Bottom edge slam:"];
-    lbLabel.font = [NSFont systemFontOfSize:12];
-    lbLabel.frame = NSMakeRect(pad + 10, y + 2, labelW, 18);
-    [c addSubview:lbLabel];
-
-    self.landscapeBottomPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(pad + 10 + labelW, y, popW, 24) pullsDown:NO];
-    self.landscapeBottomPopup.target = self;
-    self.landscapeBottomPopup.action = @selector(snapSettingChanged:);
-    [c addSubview:self.landscapeBottomPopup];
-    y -= rowH;
-
-    NSTextField *lcLabel = [NSTextField labelWithString:@"Corners:"];
-    lcLabel.font = [NSFont systemFontOfSize:12];
-    lcLabel.frame = NSMakeRect(pad + 10, y + 2, labelW, 18);
-    [c addSubview:lcLabel];
-
-    self.landscapeCornersPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(pad + 10 + labelW, y, popW, 24) pullsDown:NO];
-    self.landscapeCornersPopup.target = self;
-    self.landscapeCornersPopup.action = @selector(snapSettingChanged:);
-    [c addSubview:self.landscapeCornersPopup];
-    y -= (rowH + 6);
-
-    NSBox *sep2 = [[NSBox alloc] initWithFrame:NSMakeRect(pad, y, contentW, 1)];
+    curY += 6;
+    NSBox *sep2 = [[NSBox alloc] initWithFrame:NSMakeRect(rcX, curY, rcW, 1)];
     sep2.boxType = NSBoxSeparator;
     [c addSubview:sep2];
-    y -= 22;
+    curY += 10;
 
-    // Custom Corner Sizing Section
-    NSTextField *cHeader = [NSTextField labelWithString:@"Custom Corner Sizing (when Corners is set to Custom Size)"];
-    cHeader.font = [NSFont boldSystemFontOfSize:12];
-    cHeader.frame = NSMakeRect(pad, y, contentW, 18);
-    [c addSubview:cHeader];
-    y -= 26;
+    NSTextField *custLabel = [NSTextField labelWithString:@"Custom Corner Size (Width & Height %):"];
+    custLabel.font = [NSFont boldSystemFontOfSize:11];
+    custLabel.frame = NSMakeRect(rcX, curY, rcW, 18);
+    [c addSubview:custLabel];
+    curY += 22;
 
+    CGFloat cx = rcX;
     NSTextField *wLabel = [NSTextField labelWithString:@"Width:"];
     wLabel.font = [NSFont systemFontOfSize:12];
-    wLabel.frame = NSMakeRect(pad + 10, y + 2, 45, 18);
+    wLabel.frame = NSMakeRect(cx, curY + 2, 45, 18);
     [c addSubview:wLabel];
+    cx += 48;
 
     self.cornerWField = [NSTextField textFieldWithString:@"50"];
-    self.cornerWField.frame = NSMakeRect(pad + 60, y, 45, 22);
+    self.cornerWField.frame = NSMakeRect(cx, curY, 45, 22);
     self.cornerWField.alignment = NSTextAlignmentCenter;
     self.cornerWField.target = self;
     self.cornerWField.action = @selector(customCornerSizeChanged);
     ((NSTextFieldCell *)self.cornerWField.cell).sendsActionOnEndEditing = YES;
     [c addSubview:self.cornerWField];
+    cx += 48;
 
     NSTextField *pct1 = [NSTextField labelWithString:@"%"];
     pct1.font = [NSFont systemFontOfSize:12];
-    pct1.frame = NSMakeRect(pad + 110, y + 2, 20, 18);
+    pct1.frame = NSMakeRect(cx, curY + 2, 20, 18);
     [c addSubview:pct1];
+    cx += 28;
 
     NSTextField *hLabel = [NSTextField labelWithString:@"Height:"];
     hLabel.font = [NSFont systemFontOfSize:12];
-    hLabel.frame = NSMakeRect(pad + 140, y + 2, 50, 18);
+    hLabel.frame = NSMakeRect(cx, curY + 2, 50, 18);
     [c addSubview:hLabel];
+    cx += 54;
 
     self.cornerHField = [NSTextField textFieldWithString:@"50"];
-    self.cornerHField.frame = NSMakeRect(pad + 195, y, 45, 22);
+    self.cornerHField.frame = NSMakeRect(cx, curY, 45, 22);
     self.cornerHField.alignment = NSTextAlignmentCenter;
     self.cornerHField.target = self;
     self.cornerHField.action = @selector(customCornerSizeChanged);
     ((NSTextFieldCell *)self.cornerHField.cell).sendsActionOnEndEditing = YES;
     [c addSubview:self.cornerHField];
+    cx += 48;
 
     NSTextField *pct2 = [NSTextField labelWithString:@"%"];
     pct2.font = [NSFont systemFontOfSize:12];
-    pct2.frame = NSMakeRect(pad + 245, y + 2, 20, 18);
+    pct2.frame = NSMakeRect(cx, curY + 2, 20, 18);
     [c addSubview:pct2];
+    cx += 26;
 
     NSTextField *rangeHint = [NSTextField labelWithString:@"(10% – 90%)"];
     rangeHint.font = [NSFont systemFontOfSize:11];
     rangeHint.textColor = NSColor.secondaryLabelColor;
-    rangeHint.frame = NSMakeRect(pad + 275, y + 2, 100, 18);
+    rangeHint.frame = NSMakeRect(cx, curY + 2, 90, 18);
     [c addSubview:rangeHint];
 
     self.view = c;
@@ -2463,70 +2759,110 @@ static void RZPopulatePopup(NSPopUpButton *btn, NSArray<NSArray<NSString *> *> *
 - (void)refresh {
     if (!self.view) return;
     NSDictionary *s = RZStore.shared.snapping;
+    BOOL p = self.isPortrait;
+    self.orientControl.selectedSegment = p ? 1 : 0;
 
-    RZPopulatePopup(self.portraitTopPopup, @[
-        @[@"Top Half (Default)", @"topHalf"],
-        @[@"Maximize (Full Screen)", @"maximize"],
-        @[@"Top Third (1/3)", @"topThird"],
-        @[@"Top Two-Thirds (2/3)", @"topTwoThirds"],
-        @[@"Follow Active Template", @"template"]
-    ], s[@"portraitTop"] ?: @"topHalf");
+    // Corner popups
+    NSString *tlVal = p ? (s[@"portraitTL"] ?: s[@"portraitCorners"] ?: @"quarters")
+                        : (s[@"landscapeTL"] ?: s[@"landscapeCorners"] ?: @"quarters");
+    NSString *trVal = p ? (s[@"portraitTR"] ?: s[@"portraitCorners"] ?: @"quarters")
+                        : (s[@"landscapeTR"] ?: s[@"landscapeCorners"] ?: @"quarters");
+    NSString *blVal = p ? (s[@"portraitBL"] ?: s[@"portraitCorners"] ?: @"quarters")
+                        : (s[@"landscapeBL"] ?: s[@"landscapeCorners"] ?: @"quarters");
+    NSString *brVal = p ? (s[@"portraitBR"] ?: s[@"portraitCorners"] ?: @"quarters")
+                        : (s[@"landscapeBR"] ?: s[@"landscapeCorners"] ?: @"quarters");
 
-    RZPopulatePopup(self.portraitBottomPopup, @[
-        @[@"Bottom Half (Default)", @"bottomHalf"],
-        @[@"Horizontal Thirds", @"thirds"],
-        @[@"Bottom Third (1/3)", @"bottomThird"],
-        @[@"Bottom Two-Thirds (2/3)", @"bottomTwoThirds"],
-        @[@"Follow Active Template", @"template"]
-    ], s[@"portraitBottom"] ?: @"bottomHalf");
+    RZPopulatePopup(self.cornerTLPopup, RZCornerOptions(), tlVal);
+    RZPopulatePopup(self.cornerTRPopup, RZCornerOptions(), trVal);
+    RZPopulatePopup(self.cornerBLPopup, RZCornerOptions(), blVal);
+    RZPopulatePopup(self.cornerBRPopup, RZCornerOptions(), brVal);
 
-    RZPopulatePopup(self.portraitCornersPopup, @[
-        @[@"Quarters (1/2 × 1/2)", @"quarters"],
-        @[@"Top & Bottom Halves", @"halves"],
-        @[@"Follow Active Template", @"template"],
-        @[@"Custom Size…", @"custom"]
-    ], s[@"portraitCorners"] ?: @"quarters");
+    // Edge popups
+    NSString *topVal = p ? (s[@"portraitTop"] ?: @"topHalf")
+                         : (s[@"landscapeTop"] ?: @"maximize");
+    NSString *botVal = p ? (s[@"portraitBottom"] ?: @"bottomHalf")
+                         : (s[@"landscapeBottom"] ?: @"thirds");
+    NSString *lVal   = p ? (s[@"portraitLeft"] ?: @"leftHalf")
+                         : (s[@"landscapeLeft"] ?: @"leftHalf");
+    NSString *rVal   = p ? (s[@"portraitRight"] ?: @"rightHalf")
+                         : (s[@"landscapeRight"] ?: @"rightHalf");
 
-    RZPopulatePopup(self.landscapeTopPopup, @[
-        @[@"Maximize (Default)", @"maximize"],
-        @[@"Top Half", @"topHalf"],
-        @[@"Follow Active Template", @"template"]
-    ], s[@"landscapeTop"] ?: @"maximize");
+    RZPopulatePopup(self.edgeTopPopup, RZTopEdgeOptions(p), topVal);
+    RZPopulatePopup(self.edgeBottomPopup, RZBottomEdgeOptions(p), botVal);
+    RZPopulatePopup(self.edgeLeftPopup, RZLeftEdgeOptions(), lVal);
+    RZPopulatePopup(self.edgeRightPopup, RZRightEdgeOptions(), rVal);
 
-    RZPopulatePopup(self.landscapeBottomPopup, @[
-        @[@"Horizontal Thirds (Default)", @"thirds"],
-        @[@"Bottom Half", @"bottomHalf"],
-        @[@"Follow Active Template", @"template"]
-    ], s[@"landscapeBottom"] ?: @"thirds");
-
-    RZPopulatePopup(self.landscapeCornersPopup, @[
-        @[@"Quarters (1/2 × 1/2)", @"quarters"],
-        @[@"Left & Right Halves", @"halves"],
-        @[@"Follow Active Template", @"template"],
-        @[@"Custom Size…", @"custom"]
-    ], s[@"landscapeCorners"] ?: @"quarters");
-
+    // Custom sizes
     NSInteger cw = [(NSNumber *)(s[@"cornerCustomWidth"] ?: @50) integerValue];
     NSInteger ch = [(NSNumber *)(s[@"cornerCustomHeight"] ?: @50) integerValue];
     self.cornerWField.integerValue = cw;
     self.cornerHField.integerValue = ch;
+
+    // Screen preview
+    self.screenView.isPortrait = p;
+    self.screenView.snapping = s;
+    if (!self.screenView.selectedArea.length) {
+        self.screenView.selectedArea = @"tl";
+    }
+    self.screenView.templateZones = p
+        ? (RZStore.shared.activePortraitUUID ? [RZStore.shared findUUID:RZStore.shared.activePortraitUUID].zones : RZStore.shared.active.zones)
+        : RZStore.shared.active.zones;
+    [self.screenView setNeedsDisplay:YES];
+    [self updateStatusLabel];
 }
 
-- (void)snapSettingChanged:(id)sender {
+- (void)orientationChanged:(NSSegmentedControl *)sender {
+    self.isPortrait = (sender.selectedSegment == 1);
+    [self refresh];
+}
+
+- (void)selectArea:(NSString *)area {
+    self.screenView.selectedArea = area;
+    [self.screenView setNeedsDisplay:YES];
+    [self updateStatusLabel];
+}
+
+- (void)updateStatusLabel {
+    NSString *area = self.screenView.selectedArea ?: @"tl";
+    NSDictionary *areaNames = @{
+        @"tl": @"Top-Left (↖)",
+        @"top": @"Top Edge (↑)",
+        @"tr": @"Top-Right (↗)",
+        @"left": @"Left Edge (←)",
+        @"right": @"Right Edge (→)",
+        @"bl": @"Bottom-Left (↙)",
+        @"bottom": @"Bottom Edge (↓)",
+        @"br": @"Bottom-Right (↘)"
+    };
+    NSString *name = areaNames[area] ?: area;
+    NSDictionary *z = RZZoneForArea(area, self.isPortrait, RZStore.shared.snapping, self.screenView.templateZones, 0.5);
+    NSString *dim = z ? [NSString stringWithFormat:@"%.0f%% × %.0f%%", [z[@"w"] doubleValue] * 100.0, [z[@"h"] doubleValue] * 100.0] : @"";
+    self.statusLabel.stringValue = [NSString stringWithFormat:@"Selected: %@ · Footprint: %@", name, dim];
+}
+
+- (void)popupChanged:(NSPopUpButton *)sender {
+    NSString *area = sender.identifier;
+    NSString *val = sender.selectedItem.representedObject;
+    if (!area || !val) return;
+
     NSMutableDictionary *s = RZStore.shared.snapping;
-    if (self.portraitTopPopup.selectedItem.representedObject)
-        s[@"portraitTop"] = self.portraitTopPopup.selectedItem.representedObject;
-    if (self.portraitBottomPopup.selectedItem.representedObject)
-        s[@"portraitBottom"] = self.portraitBottomPopup.selectedItem.representedObject;
-    if (self.portraitCornersPopup.selectedItem.representedObject)
-        s[@"portraitCorners"] = self.portraitCornersPopup.selectedItem.representedObject;
-    if (self.landscapeTopPopup.selectedItem.representedObject)
-        s[@"landscapeTop"] = self.landscapeTopPopup.selectedItem.representedObject;
-    if (self.landscapeBottomPopup.selectedItem.representedObject)
-        s[@"landscapeBottom"] = self.landscapeBottomPopup.selectedItem.representedObject;
-    if (self.landscapeCornersPopup.selectedItem.representedObject)
-        s[@"landscapeCorners"] = self.landscapeCornersPopup.selectedItem.representedObject;
+    BOOL p = self.isPortrait;
+
+    if ([area isEqualToString:@"tl"])      s[p ? @"portraitTL" : @"landscapeTL"] = val;
+    else if ([area isEqualToString:@"tr"]) s[p ? @"portraitTR" : @"landscapeTR"] = val;
+    else if ([area isEqualToString:@"bl"]) s[p ? @"portraitBL" : @"landscapeBL"] = val;
+    else if ([area isEqualToString:@"br"]) s[p ? @"portraitBR" : @"landscapeBR"] = val;
+    else if ([area isEqualToString:@"top"]) s[p ? @"portraitTop" : @"landscapeTop"] = val;
+    else if ([area isEqualToString:@"bottom"]) s[p ? @"portraitBottom" : @"landscapeBottom"] = val;
+    else if ([area isEqualToString:@"left"]) s[p ? @"portraitLeft" : @"landscapeLeft"] = val;
+    else if ([area isEqualToString:@"right"]) s[p ? @"portraitRight" : @"landscapeRight"] = val;
+
     [RZStore.shared save];
+
+    self.screenView.snapping = s;
+    self.screenView.selectedArea = area;
+    [self.screenView setNeedsDisplay:YES];
+    [self updateStatusLabel];
 }
 
 - (void)customCornerSizeChanged {
@@ -2537,6 +2873,9 @@ static void RZPopulatePopup(NSPopUpButton *btn, NSArray<NSArray<NSString *> *> *
     RZStore.shared.snapping[@"cornerCustomWidth"] = @(w);
     RZStore.shared.snapping[@"cornerCustomHeight"] = @(h);
     [RZStore.shared save];
+    self.screenView.snapping = RZStore.shared.snapping;
+    [self.screenView setNeedsDisplay:YES];
+    [self updateStatusLabel];
 }
 
 @end
@@ -2599,6 +2938,7 @@ static void RZPopulatePopup(NSPopUpButton *btn, NSArray<NSArray<NSString *> *> *
     w.releasedWhenClosed = NO;
 
     self.tabs = [[NSTabView alloc] initWithFrame:NSInsetRect(((NSView *)w.contentView).bounds, 10, 10)];
+    self.tabs.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
     NSTabViewItem *t1 = [[NSTabViewItem alloc] initWithIdentifier:@"templates"];
     t1.label = @"Template Editor";
@@ -2634,23 +2974,28 @@ static void RZPopulatePopup(NSPopUpButton *btn, NSArray<NSArray<NSString *> *> *
 }
 
 - (NSView *)buildTriggerView {
-    NSView *v = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 520, 340)];
+    const CGFloat width = 840;
+    const CGFloat contentW = 560;
+    const CGFloat left = round((width - contentW) / 2);
+
+    NSView *v = [[RZFlippedView alloc] initWithFrame:NSMakeRect(0, 0, width, 520)];
+    v.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     self.triggerRadios = [NSMutableArray array];
     NSArray *titles = @[@"⌘ Command", @"⌥ Option", @"⌃ Control", @"🌐 fn (Globe)", @"Custom key"];
-    CGFloat y = 270;
+    CGFloat y = 24;
     for (NSUInteger i = 0; i < titles.count; i++) {
         NSButton *r = [NSButton radioButtonWithTitle:titles[i] target:self action:@selector(triggerPicked:)];
-        r.frame = NSMakeRect(28, y, 250, 22);
+        r.frame = NSMakeRect(left, y, 250, 22);
         r.tag = (NSInteger)i;
         [v addSubview:r];
         [self.triggerRadios addObject:r];
         if (i == 4) {
             NSButton *rec = [NSButton buttonWithTitle:@"Choose Key" target:self action:@selector(recordTriggerKey:)];
             rec.bezelStyle = NSBezelStyleRounded;
-            rec.frame = NSMakeRect(288, y - 3, 90, 26);
+            rec.frame = NSMakeRect(left + 260, y - 2, 90, 26);
             [v addSubview:rec];
         }
-        y -= 32;
+        y += 32;
     }
     NSTextField *note = [NSTextField wrappingLabelWithString:
         @"Trigger key: zones appear while you drag a window holding this key. "
@@ -2658,7 +3003,7 @@ static void RZPopulatePopup(NSPopUpButton *btn, NSArray<NSArray<NSString *> *> *
         @"e.g. if your 🌐 key emits ⌘, the correct choice is '⌘ Command'. "
         @"Custom key: hold a non-modifier key (like F13) while dragging; "
         @"letters/digits may type into the app while dragging, so function keys are recommended."];
-    note.frame = NSMakeRect(28, 24, 464, 96);
+    note.frame = NSMakeRect(left, y + 16, contentW, 96);
     note.font = [NSFont systemFontOfSize:11];
     note.textColor = NSColor.secondaryLabelColor;
     [v addSubview:note];
