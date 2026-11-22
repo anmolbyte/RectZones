@@ -761,9 +761,13 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
         if (self.overlayActive && !self.triggerDown) [self endSessionPlacing:NO];
         return;
     }
+    NSScreen *screen = RZScreenAtCG(p);
+    RZTemplate *screenT = [RZStore.shared activeForScreen:screen];
     if (!self.overlayActive) {
-        RZLog(@"session started: template=%@ zones=%lu", RZStore.shared.active.name,
-              (unsigned long)RZStore.shared.active.zones.count);
+        RZLog(@"trigger drag started: screen '%@' (%@) using template '%@' (%lu zones)",
+              screen.localizedName ?: @"Display",
+              (screen && RZFrameIsPortrait(screen.frame)) ? @"Portrait" : @"Landscape",
+              screenT.name, (unsigned long)screenT.zones.count);
         CGPoint zoomCentre;
         double zoomFactor;
         if (RZZoomParameters(&zoomCentre, &zoomFactor)) {
@@ -774,8 +778,6 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
         [self clearSnap]; // trigger overlay takes priority: hide the edge footprint
     }
     self.overlayActive = YES;
-
-    NSScreen *screen = RZScreenAtCG(p);
     NSInteger idx = -1;
     NSArray *zones = [RZStore.shared activeForScreen:screen].zones;
     if (screen) idx = RZZoneIndexAtCG(p, screen, zones);
@@ -1764,14 +1766,18 @@ static RZApp *gApp;
             NSString *dID = RZDisplayIDForScreen(NSScreen.screens[sIdx]);
             [RZStore.shared setTemplateUUID:self.editing.uuid forDisplayID:dID];
         }
-    } else { // all displays: one template everywhere, which clears the split
+    } else { // all displays: one template everywhere, which clears all splits and monitor overrides
         RZStore.shared.activeUUID = self.editing.uuid;
         RZStore.shared.activePortraitUUID = nil;
+        [RZStore.shared.displayTemplates removeAllObjects];
     }
     [RZStore.shared save];
     [RZHotkeys.shared resetCycle];
+    RZLog(@"saved template '%@' (%lu zones) for useMode=%ld (active=%@)",
+          self.editing.name, (unsigned long)self.editing.zones.count, (long)sel, RZStore.shared.activeUUID);
     [self reloadPopup];
     [self clearDirty];
+    [self syncUsePopup];
     [gApp rebuildMenu];
     [RZDisplaysUI.shared refresh];
 }
