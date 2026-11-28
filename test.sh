@@ -13,6 +13,12 @@ set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN="${TMPDIR:-/tmp}/rectzones-tests"
 
+if [ -d "/Library/Developer/CommandLineTools" ] && [ -z "${DEVELOPER_DIR:-}" ]; then
+  if ! clang --version >/dev/null 2>&1; then
+    export DEVELOPER_DIR="/Library/Developer/CommandLineTools"
+  fi
+fi
+
 clang -O2 -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Werror \
   -I "$DIR/src" \
   "$DIR/tests/rzcore_tests.m" "$DIR/src/rzcore.m" \

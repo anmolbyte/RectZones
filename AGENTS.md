@@ -22,10 +22,11 @@ single-file Objective-C app**: clang + Cocoa, zero external dependencies. Rectan
 | AX helpers (`RZWindowAt`…) | Window under cursor, read/write frames. Position is written again after resize (some apps shift it). |
 | `RZDrag` | `CGEventTap` (listen-only) state machine. Modifier state is read from **every** event — `flagsChanged` alone misses remapped keys. Window-moving check runs continuously with no threshold (Rectangle's approach) plus a title-strip heuristic. Every swept zone accumulates while the trigger is held — no second modifier; drop applies the union, releasing the trigger cancels. Accumulation is bounded by the keypress, not the drag, so the path taken before pressing does not pollute the pick; selection is scoped to one screen. Edge/corner snapping (`updateSnapWithMouse`) shows `RZFootprint` after a 0.12 s dwell when dragging without the trigger; the top band is offset by the menu bar height and top corners get a title-strip allowance (see gotcha 5). |
 | Shortcuts (`RZHotkeys`) | Carbon `RegisterEventHotKey`. Cycle memory is scoped (template vs. each grid vs. corner hop) so cycles don't clobber each other. |
-| Editor (`RZEditor*`) | Code-built UI (no xibs — CLT has no ibtool). Canvas is `isFlipped=YES` to match the zone model. Selecting a template in the popup activates it. |
-| Displays UI (`RZDisplaysUI`) | Code-built UI for orientation defaults (Landscape / Portrait) and per-monitor custom template assignments. |
+| Editor (`RZEditor*`) | Code-built UI for Zone Grids (optional ⌘-drag multi-cell layouts) with embedded trigger key selector. Canvas is `isFlipped=YES` to match the zone model. |
+| Monitors UI (`RZMonitorsUI`) | Unified displays and window snapping: visual monitor selector, interactive hotspot click-to-pick, orientation defaults (Landscape / Portrait), per-monitor custom sizing, quick presets (e.g. Top/Bottom halves for portrait), and optional zone grid assignment. |
 | Shortcuts UI (`RZShortcutsUI`) | Press-to-record rows with mini previews (`RZMiniGridView`). Bare ⎋ cancels recording; modified ⎋ combos are recordable. |
-| `RZSettings` | One window, four tabs (Template Editor / Displays / Trigger Key / Shortcuts). |
+| `RZGeneralUI` (`RZCloudSync`) | General Settings tab: `Save to iCloud` (iCloud Drive sync), local `.json` Import/Export, startup & snapping options, and snap preview highlight color/style (`Translucent` / `Subtle` / `Outline Only`). |
+| `RZSettings` | One window, four tabs (Monitors / Shortcuts / Zone Grids / General). |
 | `RZApp` | Menu bar item (template image drawn in `RZMenuBarImage`; a warning triangle badges the untrusted state), permission polling, single-instance guard. |
 | `RZ_SNAPSHOT` section | Alternate `main()` that renders the real UI views to PNGs for the README (no screen-recording permission needed). |
 
@@ -63,8 +64,8 @@ open build/RectZones.app
   remove-and-re-add step above is the accepted cost of an ad-hoc build.
 - You cannot test drag interactions yourself: have the user try, then read
   `/tmp/rectzones.log`.
-- Screenshots for the README: `clang -DRZ_SNAPSHOT -fobjc-arc src/main.m -o /tmp/rz-snap
-  -framework Cocoa -framework Carbon -framework ApplicationServices && /tmp/rz-snap docs`
+- Screenshots for the README: `clang -DRZ_SNAPSHOT -fobjc-arc src/main.m src/rzcore.m -o /tmp/rz-snap
+  -framework Cocoa -framework Carbon -framework ApplicationServices -framework ServiceManagement && /tmp/rz-snap docs`
 
 ## Field-tested gotchas (do not relearn these)
 
@@ -186,8 +187,10 @@ outside a deliberate, announced migration.
 
 ## Roadmap / open items
 
-- Launch at login (`SMAppService`).
-- Rectangle parity extras: previous display, center, restore.
+- ~~Launch at login (`SMAppService`).~~ **Done.** Toggleable from General settings and status bar menu.
+- ~~Zero delay edge/corner snapping.~~ **Done.** Configurable snap delay in General settings (`0 ms (Instant)` through `250 ms`).
+- ~~Restore pre-snap size on unsnap / restore shortcut.~~ **Done.** Preserves pre-snap floating frame across snap cycles, restores window size smoothly under cursor when dragged away, toggleable in General settings (`Restore size when unsnapped`).
+- Rectangle parity extras: previous display, center.
 - ~~Per-screen templates.~~ **Done.** Monitors default to landscape or portrait templates based on orientation; custom templates can be assigned to individual displays and are remembered across reconnects and port changes using hardware-derived display UUIDs (`CGDisplayCreateUUIDFromDisplayID`).
 - ~~Test coverage.~~ **Done.** The pure logic — zone geometry, placement math, config
   read/write — now lives in `src/rzcore.m`, which `build.sh` compiles alongside

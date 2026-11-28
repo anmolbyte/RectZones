@@ -5,6 +5,7 @@
 #import <Cocoa/Cocoa.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
+#import <ServiceManagement/ServiceManagement.h>
 #import <dlfcn.h>
 
 // Zone geometry, placement math, config encoding, and the log timestamp format.
@@ -14,16 +15,43 @@
 
 // Diagnostic log: /tmp/rectzones.log — see what actually happened when debugging.
 // The timestamp format lives in rzcore.m so the test suite can pin it.
+static void RZTrimLogFile(const char *path, size_t maxBytes, size_t keepBytes) {
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:@(path)];
+    if (!fh) return;
+    unsigned long long sz = [fh seekToEndOfFile];
+    if (sz <= maxBytes) {
+        [fh closeFile];
+        return;
+    }
+    [fh seekToFileOffset:(sz - keepBytes)];
+    NSData *tail = [fh readDataToEndOfFile];
+    [fh closeFile];
+    [tail writeToFile:@(path) atomically:YES];
+}
+
 static void RZLog(NSString *fmt, ...) {
+    static NSLock *logLock;
+    static NSInteger logCount = 0;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        logLock = [NSLock new];
+        RZTrimLogFile("/tmp/rectzones.log", 512 * 1024, 128 * 1024);
+    });
     va_list ap;
     va_start(ap, fmt);
     NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
     va_end(ap);
+    [logLock lock];
+    if (++logCount >= 500) {
+        logCount = 0;
+        RZTrimLogFile("/tmp/rectzones.log", 1024 * 1024, 192 * 1024);
+    }
     FILE *f = fopen("/tmp/rectzones.log", "a");
     if (f) {
         fprintf(f, "%s %s\n", RZLogTimestamp(NSDate.date).UTF8String, s.UTF8String);
         fclose(f);
     }
+    [logLock unlock];
 }
 
 #pragma mark - Model
@@ -39,27 +67,63 @@ _Static_assert(RZModOption  == NSEventModifierFlagOption,  "RZModOption drifted 
 // Display identifier: stable across unplugging, port changes, and reboots.
 // Uses CoreGraphics's persistent UUID derived from EDID/hardware identity;
 // falls back to EDID vendor/model/serial or display name.
+// Cached per CGDirectDisplayID and invalidated on display reconfiguration.
+static NSMutableDictionary<NSNumber *, NSString *> *RZDisplayIDCache(NSLock **outLock) {
+    static NSMutableDictionary<NSNumber *, NSString *> *cache;
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cache = [NSMutableDictionary dictionary];
+        lock = [NSLock new];
+    });
+    if (outLock) *outLock = lock;
+    return cache;
+}
+
+static void RZInvalidateDisplayIDCache(void) {
+    NSLock *lock = nil;
+    NSMutableDictionary *cache = RZDisplayIDCache(&lock);
+    [lock lock];
+    [cache removeAllObjects];
+    [lock unlock];
+}
+
 static NSString *RZDisplayIDForScreen(NSScreen *screen) {
     if (!screen) return @"";
     NSNumber *num = screen.deviceDescription[@"NSScreenNumber"];
     if (!num) return @"";
+    NSLock *lock = nil;
+    NSMutableDictionary<NSNumber *, NSString *> *cache = RZDisplayIDCache(&lock);
+    [lock lock];
+    NSString *cached = cache[num];
+    [lock unlock];
+    if (cached) return cached;
+
     CGDirectDisplayID did = (CGDirectDisplayID)num.unsignedIntValue;
+    NSString *resolved = nil;
     CFUUIDRef uuidRef = CGDisplayCreateUUIDFromDisplayID(did);
     if (uuidRef) {
         CFStringRef str = CFUUIDCreateString(kCFAllocatorDefault, uuidRef);
         CFRelease(uuidRef);
         if (str) {
             NSString *s = CFBridgingRelease(str);
-            if (s.length) return s;
+            if (s.length) resolved = s;
         }
     }
-    uint32_t v = CGDisplayVendorNumber(did);
-    uint32_t m = CGDisplayModelNumber(did);
-    uint32_t s = CGDisplaySerialNumber(did);
-    if (v || m || s) {
-        return [NSString stringWithFormat:@"EDID-%04x-%04x-%08x", v, m, s];
+    if (!resolved.length) {
+        uint32_t v = CGDisplayVendorNumber(did);
+        uint32_t m = CGDisplayModelNumber(did);
+        uint32_t s = CGDisplaySerialNumber(did);
+        if (v || m || s) {
+            resolved = [NSString stringWithFormat:@"EDID-%04x-%04x-%08x", v, m, s];
+        } else {
+            resolved = screen.localizedName.length ? screen.localizedName : [NSString stringWithFormat:@"display-%u", did];
+        }
     }
-    return screen.localizedName.length ? screen.localizedName : [NSString stringWithFormat:@"display-%u", did];
+    [lock lock];
+    cache[num] = resolved;
+    [lock unlock];
+    return resolved;
 }
 
 static NSString *RZDisplayNameForScreen(NSScreen *screen, NSUInteger index) {
@@ -68,6 +132,43 @@ static NSString *RZDisplayNameForScreen(NSScreen *screen, NSUInteger index) {
     if (name.length) return name;
     return [NSString stringWithFormat:@"Display %lu", (unsigned long)(index + 1)];
 }
+
+#pragma mark - Launch at login
+
+@interface RZLaunchAtLogin : NSObject
++ (BOOL)isEnabled;
++ (BOOL)setEnabled:(BOOL)enabled error:(NSError **)outError;
+@end
+
+@implementation RZLaunchAtLogin
+
++ (BOOL)isEnabled {
+    if (@available(macOS 13.0, *)) {
+        SMAppService *service = [SMAppService mainAppService];
+        return service.status == SMAppServiceStatusEnabled;
+    }
+    return NO;
+}
+
++ (BOOL)setEnabled:(BOOL)enabled error:(NSError **)outError {
+    if (@available(macOS 13.0, *)) {
+        SMAppService *service = [SMAppService mainAppService];
+        if (enabled) {
+            if (service.status == SMAppServiceStatusEnabled) return YES;
+            return [service registerAndReturnError:outError];
+        } else {
+            if (service.status != SMAppServiceStatusEnabled) return YES;
+            return [service unregisterAndReturnError:outError];
+        }
+    }
+    return NO;
+}
+
+@end
+
+static BOOL gRZStoreInitialized = NO;
+static void RZCloudSyncScheduleAutoPush(NSDictionary *cfg);
+static BOOL RZCloudSyncIsApplyingRemote(void);
 
 @interface RZStore : NSObject
 @property (nonatomic, strong) NSMutableArray<RZTemplate *> *templates;
@@ -79,19 +180,34 @@ static NSString *RZDisplayNameForScreen(NSScreen *screen, NSUInteger index) {
 // Per-display template overrides: display identifier string -> template UUID string.
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *displayTemplates;
 @property (nonatomic, strong) NSMutableDictionary *snapping;
-@property (nonatomic, copy) NSString *trigger; // cmd | alt | ctrl | fn | custom
+@property (nonatomic, copy) NSString *trigger; // cmd | alt | ctrl | fn | custom | none
 @property (nonatomic) NSInteger customKey;     // key held down while trigger=custom
 @property (nonatomic) NSInteger gap;           // placement gap (px, all four sides)
 // action id → {key: keyCode, mods: NSEventModifierFlags}
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *shortcuts;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *snappingCache;
+@property (nonatomic, strong) NSLock *cacheLock;
 + (instancetype)shared;
 - (RZTemplate *)active;
 - (RZTemplate *)activeForScreen:(NSScreen *)screen;
+- (NSDictionary *)snappingForScreen:(NSScreen *)screen;
+- (void)invalidateCaches;
+- (NSDictionary *)currentConfigDictionary;
+- (void)applyConfigDictionary:(NSDictionary *)cfg save:(BOOL)save;
 - (void)save;
 - (void)upsert:(RZTemplate *)t;
 - (void)removeUUID:(NSString *)uuid;
 - (void)setTemplateUUID:(NSString *)templateUUID forDisplayID:(NSString *)displayID;
 - (NSString *)customTemplateUUIDForDisplayID:(NSString *)displayID;
+- (NSInteger)snapDelayMs;
+- (void)setSnapDelayMs:(NSInteger)ms;
+- (double)snapDelayForScreen:(NSScreen *)screen;
+- (BOOL)restoreOnUnsnap;
+- (void)setRestoreOnUnsnap:(BOOL)v;
+- (NSString *)previewStyle;
+- (void)setPreviewStyle:(NSString *)style;
+- (NSString *)previewColor;
+- (void)setPreviewColor:(NSString *)color;
 @end
 
 @implementation RZStore
@@ -99,8 +215,65 @@ static NSString *RZDisplayNameForScreen(NSScreen *screen, NSUInteger index) {
 + (instancetype)shared {
     static RZStore *s;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ s = [RZStore new]; [s load]; });
+    dispatch_once(&once, ^{
+        s = [RZStore new];
+        s.cacheLock = [NSLock new];
+        s.snappingCache = [NSMutableDictionary dictionary];
+        [s load];
+    });
     return s;
+}
+
+- (void)invalidateCaches {
+    [self.cacheLock lock];
+    [self.snappingCache removeAllObjects];
+    [self.cacheLock unlock];
+}
+
+- (BOOL)restoreOnUnsnap {
+    NSNumber *n = self.snapping[@"restoreOnUnsnap"];
+    return n ? [n boolValue] : YES;
+}
+
+- (void)setRestoreOnUnsnap:(BOOL)v {
+    self.snapping[@"restoreOnUnsnap"] = @(v);
+    [self save];
+}
+
+- (NSInteger)snapDelayMs {
+    NSNumber *n = self.snapping[@"snapDelayMs"];
+    if (!n) return 0;
+    return [n integerValue];
+}
+
+- (void)setSnapDelayMs:(NSInteger)ms {
+    self.snapping[@"snapDelayMs"] = @(MAX(0, ms));
+    [self save];
+}
+
+- (double)snapDelayForScreen:(NSScreen *)screen {
+    NSDictionary *sc = [self snappingForScreen:screen];
+    NSNumber *n = sc[@"snapDelayMs"] ?: self.snapping[@"snapDelayMs"];
+    if (!n) return 0.0;
+    return MAX(0.0, [n doubleValue] / 1000.0);
+}
+
+- (NSString *)previewStyle {
+    return RZSanitizePreviewStyle(self.snapping[@"previewStyle"]);
+}
+
+- (void)setPreviewStyle:(NSString *)style {
+    self.snapping[@"previewStyle"] = RZSanitizePreviewStyle(style);
+    [self save];
+}
+
+- (NSString *)previewColor {
+    return RZSanitizePreviewColor(self.snapping[@"previewColor"]);
+}
+
+- (void)setPreviewColor:(NSString *)color {
+    self.snapping[@"previewColor"] = RZSanitizePreviewColor(color);
+    [self save];
 }
 
 - (NSString *)path {
@@ -110,28 +283,40 @@ static NSString *RZDisplayNameForScreen(NSScreen *screen, NSUInteger index) {
     return [dir stringByAppendingPathComponent:@"config.json"];
 }
 
+- (NSDictionary *)currentConfigDictionary {
+    return RZConfigDictionary(self.templates, self.activeUUID, self.activePortraitUUID,
+                              self.displayTemplates, self.trigger, self.customKey,
+                              self.gap, self.shortcuts, self.snapping);
+}
+
+- (void)applyConfigDictionary:(NSDictionary *)cfg save:(BOOL)save {
+    NSDictionary *d = [cfg isKindOfClass:NSDictionary.class] ? cfg : nil;
+    self.templates  = RZTemplatesFromConfig(d);
+    self.activeUUID = RZResolveActiveUUID(RZActiveUUIDFromConfig(d, NO), self.templates);
+    // Not resolved against the template list: an unset portrait choice must stay
+    // unset rather than being pinned to templates[0], which would silently turn
+    // "same everywhere" into a second binding nobody asked for.
+    NSString *portrait = RZActiveUUIDFromConfig(d, YES);
+    self.activePortraitUUID = [portrait isEqualToString:self.activeUUID] ? nil
+                            : ([self findUUID:portrait] ? portrait : nil);
+    self.displayTemplates = RZDisplaysFromConfig(d);
+    self.snapping   = RZSnappingConfigFromConfig(d);
+    self.trigger    = RZTriggerFromConfig(d);
+    self.customKey  = RZCustomKeyFromConfig(d);
+    self.gap        = RZGapFromConfig(d);
+    self.shortcuts  = RZShortcutsFromConfig(d);
+    [self invalidateCaches];
+    if (save) [self save];
+}
+
 // Reading the file is this class's job; making sense of what came out of it is
 // rzcore's, so that a mangled config can be tested without one on disk.
 - (void)load {
     NSData *data = [NSData dataWithContentsOfFile:[self path]];
     id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
     NSDictionary *cfg = [parsed isKindOfClass:NSDictionary.class] ? parsed : nil;
-
-    self.templates  = RZTemplatesFromConfig(cfg);
-    self.activeUUID = RZResolveActiveUUID(RZActiveUUIDFromConfig(cfg, NO), self.templates);
-    // Not resolved against the template list: an unset portrait choice must stay
-    // unset rather than being pinned to templates[0], which would silently turn
-    // "same everywhere" into a second binding nobody asked for.
-    NSString *portrait = RZActiveUUIDFromConfig(cfg, YES);
-    self.activePortraitUUID = [portrait isEqualToString:self.activeUUID] ? nil
-                            : ([self findUUID:portrait] ? portrait : nil);
-    self.displayTemplates = RZDisplaysFromConfig(cfg);
-    self.snapping   = RZSnappingConfigFromConfig(cfg);
-    self.trigger    = RZTriggerFromConfig(cfg);
-    self.customKey  = RZCustomKeyFromConfig(cfg);
-    self.gap        = RZGapFromConfig(cfg);
-    self.shortcuts  = RZShortcutsFromConfig(cfg);
-    [self save];
+    [self applyConfigDictionary:cfg save:YES];
+    gRZStoreInitialized = YES;
 }
 
 - (RZTemplate *)findUUID:(NSString *)uuid {
@@ -162,11 +347,22 @@ static NSString *RZDisplayNameForScreen(NSScreen *screen, NSUInteger index) {
     return [self active];
 }
 
-- (NSMutableDictionary *)snappingForScreen:(NSScreen *)screen {
-    if (!screen) return RZSnappingConfigForDisplay(nil, NO, self.snapping);
-    NSString *dispID = RZDisplayIDForScreen(screen);
-    BOOL isPortrait = RZFrameIsPortrait(screen.frame);
-    return RZSnappingConfigForDisplay(dispID, isPortrait, self.snapping);
+- (NSDictionary *)snappingForScreen:(NSScreen *)screen {
+    NSString *dispID = screen ? RZDisplayIDForScreen(screen) : @"";
+    BOOL isPortrait = screen ? RZFrameIsPortrait(screen.frame) : NO;
+    NSString *key = [NSString stringWithFormat:@"%@|%d", dispID ?: @"", isPortrait];
+    [self.cacheLock lock];
+    NSDictionary *cached = self.snappingCache[key];
+    [self.cacheLock unlock];
+    if (cached) return cached;
+
+    NSDictionary *computed = RZSnappingConfigForDisplay(dispID.length ? dispID : nil, isPortrait, self.snapping);
+    if (computed) {
+        [self.cacheLock lock];
+        self.snappingCache[key] = computed;
+        [self.cacheLock unlock];
+    }
+    return computed;
 }
 
 - (NSDictionary *)customSnappingForDisplayID:(NSString *)displayID {
@@ -198,11 +394,13 @@ static NSString *RZDisplayNameForScreen(NSScreen *screen, NSUInteger index) {
 }
 
 - (void)save {
-    NSDictionary *cfg = RZConfigDictionary(self.templates, self.activeUUID, self.activePortraitUUID,
-                                           self.displayTemplates, self.trigger, self.customKey,
-                                           self.gap, self.shortcuts, self.snapping);
+    [self invalidateCaches];
+    NSDictionary *cfg = [self currentConfigDictionary];
     NSData *data = [NSJSONSerialization dataWithJSONObject:cfg options:NSJSONWritingPrettyPrinted error:nil];
     [data writeToFile:[self path] atomically:YES];
+    if (gRZStoreInitialized && !RZCloudSyncIsApplyingRemote()) {
+        RZCloudSyncScheduleAutoPush(cfg);
+    }
 }
 
 - (void)upsert:(RZTemplate *)t {
@@ -247,6 +445,7 @@ static NSString *RZDisplayNameForScreen(NSScreen *screen, NSUInteger index) {
 // Trigger key: user-selectable (keyboard remaps mean ⌘ isn't the same physical key for everyone).
 static CGEventFlags RZTriggerMask(void) {
     NSString *t = RZStore.shared.trigger;
+    if ([t isEqualToString:@"none"])   return 0; // zone-grid drag trigger disabled
     if ([t isEqualToString:@"alt"])    return kCGEventFlagMaskAlternate;
     if ([t isEqualToString:@"ctrl"])   return kCGEventFlagMaskControl;
     if ([t isEqualToString:@"fn"])     return kCGEventFlagMaskSecondaryFn;
@@ -336,6 +535,47 @@ static NSInteger RZZoneIndexAtCG(CGPoint p, NSScreen *screen, NSArray *zones) {
 
 #pragma mark - Overlay
 
+static NSColor *RZColorFromSpec(NSString *spec) {
+    NSString *s = RZSanitizePreviewColor(spec);
+    if (![s isEqualToString:@"accent"] && s.length == 7) {
+        unsigned int rgb = 0;
+        NSScanner *sc = [NSScanner scannerWithString:[s substringFromIndex:1]];
+        if ([sc scanHexInt:&rgb]) {
+            CGFloat r = ((rgb >> 16) & 0xFF) / 255.0;
+            CGFloat g = ((rgb >> 8)  & 0xFF) / 255.0;
+            CGFloat b = (rgb         & 0xFF) / 255.0;
+            return [NSColor colorWithSRGBRed:r green:g blue:b alpha:1.0];
+        }
+    }
+    return NSColor.controlAccentColor;
+}
+
+static NSString *RZHexFromColor(NSColor *color) {
+    NSColor *rgb = [color colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    if (!rgb) return @"accent";
+    NSInteger r = MAX(0, MIN(255, (NSInteger)llround(rgb.redComponent * 255.0)));
+    NSInteger g = MAX(0, MIN(255, (NSInteger)llround(rgb.greenComponent * 255.0)));
+    NSInteger b = MAX(0, MIN(255, (NSInteger)llround(rgb.blueComponent * 255.0)));
+    return [NSString stringWithFormat:@"#%02lX%02lX%02lX", (long)r, (long)g, (long)b];
+}
+
+// Draws a single snap preview footprint cleanly for both RZFootprintView and UI samples.
+static void RZDrawPreviewBox(NSRect bounds, NSColor *accent, NSString *style, CGFloat radius) {
+    BOOL isOutline = [style isEqualToString:@"outline"];
+    BOOL isSubtle  = [style isEqualToString:@"subtle"];
+    CGFloat lw = isSubtle ? 2.5 : 3.0;
+    NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(bounds, lw * 0.5, lw * 0.5)
+                                                      xRadius:radius yRadius:radius];
+    if (!isOutline) {
+        CGFloat fillAlpha = isSubtle ? 0.12 : 0.28;
+        [[accent colorWithAlphaComponent:fillAlpha] setFill];
+        [p fill];
+    }
+    [[accent colorWithAlphaComponent:(isSubtle ? 0.85 : 0.92)] setStroke];
+    p.lineWidth = lw;
+    [p stroke];
+}
+
 @interface RZZoneView : NSView
 @property (nonatomic, strong) NSArray *zones;
 @property (nonatomic) NSInteger hovered;
@@ -348,7 +588,10 @@ static NSInteger RZZoneIndexAtCG(CGPoint p, NSScreen *screen, NSArray *zones) {
 
 - (void)drawRect:(NSRect)dirtyRect {
     NSSize sz = self.bounds.size;
-    NSColor *accent = NSColor.controlAccentColor;
+    NSColor *accent = RZColorFromSpec(RZStore.shared.previewColor);
+    NSString *style = RZStore.shared.previewStyle;
+    BOOL isOutline = [style isEqualToString:@"outline"];
+    BOOL isSubtle  = [style isEqualToString:@"subtle"];
     // The panel is sized to the screen's visibleFrame and this view fills it, so
     // view points and screen points are the same thing — verified, not assumed —
     // and the gap needs no conversion. If the panel ever stops matching the
@@ -373,17 +616,19 @@ static NSInteger RZZoneIndexAtCG(CGPoint p, NSScreen *screen, NSArray *zones) {
         BOOL isSel = [self.selected containsIndex:i];
         BOOL isCov = !isSel && [self.covered containsIndex:i];
         BOOL isHov = (NSInteger)i == self.hovered;
-        if (isSel)      [[accent colorWithAlphaComponent:0.42] setFill];
-        else if (isCov) [[accent colorWithAlphaComponent:0.33] setFill];
-        else if (isHov) [[accent colorWithAlphaComponent:0.30] setFill];
-        else            [[[NSColor grayColor] colorWithAlphaComponent:0.14] setFill];
-        [path fill];
+        if (!isOutline) {
+            if (isSel)      [[accent colorWithAlphaComponent:(isSubtle ? 0.18 : 0.42)] setFill];
+            else if (isCov) [[accent colorWithAlphaComponent:(isSubtle ? 0.13 : 0.33)] setFill];
+            else if (isHov) [[accent colorWithAlphaComponent:(isSubtle ? 0.11 : 0.30)] setFill];
+            else            [[[NSColor grayColor] colorWithAlphaComponent:(isSubtle ? 0.06 : 0.14)] setFill];
+            [path fill];
+        }
         if (isSel || isCov || isHov) {
             [[accent colorWithAlphaComponent:0.95] setStroke];
             path.lineWidth = isSel ? 3 : 2.5;
         } else {
-            [[[NSColor grayColor] colorWithAlphaComponent:0.55] setStroke];
-            path.lineWidth = 1.5;
+            [[[NSColor grayColor] colorWithAlphaComponent:(isOutline ? 0.42 : 0.55)] setStroke];
+            path.lineWidth = isOutline ? 1.0 : 1.5;
         }
         [path stroke];
     }
@@ -397,17 +642,10 @@ static NSInteger RZZoneIndexAtCG(CGPoint p, NSScreen *screen, NSArray *zones) {
 
 @implementation RZFootprintView
 - (void)drawRect:(NSRect)dirtyRect {
-    // The panel is now the exact rect the window will occupy, so inset only
-    // enough to keep the 3 pt stroke inside the bounds. The old 4 pt inset was
-    // cosmetic and, on top of a panel that ignored the gap entirely, made the
-    // footprint doubly wrong about where the window was going.
-    NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(self.bounds, 1.5, 1.5)
-                                                      xRadius:10 yRadius:10];
-    [[NSColor.controlAccentColor colorWithAlphaComponent:0.28] setFill];
-    [p fill];
-    [[NSColor.controlAccentColor colorWithAlphaComponent:0.9] setStroke];
-    p.lineWidth = 3;
-    [p stroke];
+    RZDrawPreviewBox(self.bounds,
+                     RZColorFromSpec(RZStore.shared.previewColor),
+                     RZStore.shared.previewStyle,
+                     10.0);
 }
 @end
 
@@ -444,6 +682,7 @@ static NSInteger RZZoneIndexAtCG(CGPoint p, NSScreen *screen, NSArray *zones) {
         p.contentView = [RZFootprintView new];
         self.panel = p;
     }
+    self.panel.contentView.needsDisplay = YES;
     [self.panel setFrame:nsRect display:YES];
     [self.panel orderFrontRegardless];
 }
@@ -541,14 +780,16 @@ static AXUIElementRef RZWindowAt(CGPoint p) {
         CFRelease(el);
         return (AXUIElementRef)win;
     }
-    // Climb up until the role is AXWindow
+    // Climb up until the role is AXWindow (deep Electron/Chromium/SwiftUI trees can exceed 12 levels)
     AXUIElementRef cur = el;
-    for (int i = 0; i < 12 && cur; i++) {
+    for (int i = 0; i < 40 && cur; i++) {
         CFTypeRef role = NULL;
         if (AXUIElementCopyAttributeValue(cur, CFSTR("AXRole"), &role) == kAXErrorSuccess && role) {
             BOOL isWin = CFEqual(role, CFSTR("AXWindow"));
+            BOOL isApp = CFEqual(role, CFSTR("AXApplication"));
             CFRelease(role);
             if (isWin) return cur;
+            if (isApp) break;
         }
         CFTypeRef parent = NULL;
         if (AXUIElementCopyAttributeValue(cur, CFSTR("AXParent"), &parent) != kAXErrorSuccess || !parent) break;
@@ -593,28 +834,161 @@ static void RZSetWindowFrame(AXUIElementRef win, CGRect rect) {
     if (sv) CFRelease(sv);
 }
 
+extern AXError _AXUIElementGetWindow(AXUIElementRef element, CGWindowID *outWindowID);
+
+static CGWindowID RZWindowID(AXUIElementRef win) {
+    if (!win) return 0;
+    CGWindowID wid = 0;
+    if (_AXUIElementGetWindow(win, &wid) == kAXErrorSuccess && wid != 0) {
+        return wid;
+    }
+    return (CGWindowID)CFHash(win);
+}
+
+#pragma mark - Window History (pre-snap frames for unsnapping & restore)
+
+@interface RZWindowRecord : NSObject
+@property (nonatomic) CGRect restoreRect;
+@property (nonatomic) CGRect snappedRect;
+@property (nonatomic) CFAbsoluteTime timestamp;
+@end
+
+@implementation RZWindowRecord
+@end
+
+@interface RZWindowHistory : NSObject
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, RZWindowRecord *> *records;
++ (instancetype)shared;
+- (void)recordPreSnapFrame:(CGRect)cur snappedFrame:(CGRect)target forWindow:(AXUIElementRef)win;
+- (RZWindowRecord *)recordForWindow:(AXUIElementRef)win;
+- (void)markUnsnappedForWindow:(AXUIElementRef)win;
+- (void)removeRecordForWindow:(AXUIElementRef)win;
+@end
+
+@implementation RZWindowHistory
+
++ (instancetype)shared {
+    static RZWindowHistory *s;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        s = [RZWindowHistory new];
+        s.records = [NSMutableDictionary dictionary];
+    });
+    return s;
+}
+
+- (void)recordPreSnapFrame:(CGRect)cur snappedFrame:(CGRect)target forWindow:(AXUIElementRef)win {
+    CGWindowID wid = RZWindowID(win);
+    if (!wid) return;
+    RZWindowRecord *rec = self.records[@(wid)];
+    if (!rec) {
+        rec = [RZWindowRecord new];
+        rec.restoreRect = cur;
+        rec.snappedRect = target;
+        rec.timestamp = CFAbsoluteTimeGetCurrent();
+        self.records[@(wid)] = rec;
+        RZLog(@"windowHistory: recorded pre-snap frame (%.0f,%.0f,%.0f,%.0f) for wid=%u",
+              cur.origin.x, cur.origin.y, cur.size.width, cur.size.height, (unsigned int)wid);
+    } else {
+        BOOL isSnappedSize = (rec.snappedRect.size.width > 0 &&
+                              fabs(cur.size.width - rec.snappedRect.size.width) < 25.0 &&
+                              fabs(cur.size.height - rec.snappedRect.size.height) < 25.0);
+        if (!isSnappedSize && cur.size.width >= 100 && cur.size.height >= 100) {
+            rec.restoreRect = cur;
+            RZLog(@"windowHistory: updated restore frame (%.0f,%.0f,%.0f,%.0f) for wid=%u",
+                  cur.origin.x, cur.origin.y, cur.size.width, cur.size.height, (unsigned int)wid);
+        }
+        rec.snappedRect = target;
+        rec.timestamp = CFAbsoluteTimeGetCurrent();
+    }
+    if (self.records.count > 100) {
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        NSMutableArray *stale = [NSMutableArray array];
+        for (NSNumber *k in self.records) {
+            if (now - self.records[k].timestamp > 86400.0) [stale addObject:k];
+        }
+        [self.records removeObjectsForKeys:stale];
+    }
+}
+
+- (RZWindowRecord *)recordForWindow:(AXUIElementRef)win {
+    CGWindowID wid = RZWindowID(win);
+    if (!wid) return nil;
+    return self.records[@(wid)];
+}
+
+- (void)markUnsnappedForWindow:(AXUIElementRef)win {
+    CGWindowID wid = RZWindowID(win);
+    if (!wid) return;
+    RZWindowRecord *rec = self.records[@(wid)];
+    if (rec) {
+        rec.snappedRect = CGRectZero;
+        rec.timestamp = CFAbsoluteTimeGetCurrent();
+    }
+}
+
+- (void)removeRecordForWindow:(AXUIElementRef)win {
+    CGWindowID wid = RZWindowID(win);
+    if (!wid) return;
+    [self.records removeObjectForKey:@(wid)];
+}
+
+@end
+
+// Snap a window and record both its pre-snap frame and its actual post-resize frame.
+// Recording the actual resulting frame ensures unsnap detection still matches even
+// when an app enforces minimum width/height constraints and clamps targetCG.
+static void RZSnapWindowAndRecord(AXUIElementRef win, CGRect targetCG) {
+    if (!win) return;
+    CGRect preFrame = CGRectZero;
+    BOOL hasPre = RZWindowFrameGet(win, &preFrame);
+    RZSetWindowFrame(win, targetCG);
+    CGRect actualFrame = CGRectZero;
+    CGRect snapped = RZWindowFrameGet(win, &actualFrame) ? actualFrame : targetCG;
+    if (hasPre) {
+        [RZWindowHistory.shared recordPreSnapFrame:preFrame snappedFrame:snapped forWindow:win];
+    }
+}
+
 #pragma mark - Drag monitor
 
-@interface RZDrag : NSObject
-@property (nonatomic) CFMachPortRef tap;
+@interface RZDrag : NSObject {
+    CFMachPortRef _tap;
+    CFRunLoopSourceRef _tapSource;
+}
+@property (nonatomic) CGEventMask activeMask;
 @property (nonatomic) BOOL mouseDownFlag, dragging, triggerDown, overlayActive;
 @property (nonatomic) BOOL logTrig;
 @property (nonatomic) NSInteger logHover;
 @property (nonatomic) BOOL windowMoving, titleGrab, loggedInactive, customDown;
+@property (nonatomic) BOOL unsnapDone;
+@property (nonatomic) CGRect initialWindowRect;
+@property (nonatomic) CGFloat grabOffsetY;
+@property (nonatomic) double grabRatioX;
 @property (nonatomic) NSInteger acquireAttempts;
 @property (nonatomic) CFAbsoluteTime lastAcquire;
+@property (nonatomic) CFAbsoluteTime lastPosProbe;
 // Edge/corner snapping (no trigger key)
 @property (nonatomic, copy) NSString *snapKind;
 @property (nonatomic) CFAbsoluteTime snapSince;
 @property (nonatomic) BOOL snapActive;
 @property (nonatomic) NSRect snapTarget;
-@property (nonatomic) CGPoint downPos, windowStart;
+@property (nonatomic) NSRect shownSnapRect;
+@property (nonatomic) CGPoint downPos, windowStart, lastPointer;
+@property (nonatomic) CFAbsoluteTime cancelGraceUntil;
+@property (nonatomic) CGPoint cancelGracePos;
+@property (nonatomic, strong) NSDictionary<NSNumber *, NSIndexSet *> *cancelSelection;
+@property (nonatomic, strong) NSScreen *cancelHovScreen;
+@property (nonatomic) NSInteger cancelHovIndex;
 @property (nonatomic) AXUIElementRef window; // retained
 @property (nonatomic, strong) NSScreen *hovScreen;
 @property (nonatomic) NSInteger hovIndex;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSMutableIndexSet *> *selected;
 + (instancetype)shared;
 - (void)start;
+- (void)reloadEventTap;
+- (void)clearCancelGrace;
+- (void)endSessionPlacing:(BOOL)place;
 - (BOOL)running;
 @end
 
@@ -633,33 +1007,122 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
     return s;
 }
 
-- (BOOL)running { return self.tap != NULL; }
+- (BOOL)running { return _tap != NULL; }
 
-- (void)start {
-    if (self.tap || !AXIsProcessTrusted()) return;
+- (CGEventMask)desiredEventMask {
     CGEventMask mask = CGEventMaskBit(kCGEventLeftMouseDown) |
                        CGEventMaskBit(kCGEventLeftMouseDragged) |
-                       CGEventMaskBit(kCGEventLeftMouseUp) |
-                       CGEventMaskBit(kCGEventFlagsChanged) |
-                       CGEventMaskBit(kCGEventKeyDown) |
-                       CGEventMaskBit(kCGEventKeyUp);
-    self.tap = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionListenOnly,
-                                mask, RZTapCB, (__bridge void *)self);
-    if (!self.tap) return;
-    CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, self.tap, 0);
-    CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
-    CFRelease(src);
-    CGEventTapEnable(self.tap, true);
-    RZLog(@"event tap installed");
+                       CGEventMaskBit(kCGEventLeftMouseUp);
+    NSString *trig = RZStore.shared.trigger;
+    if ([trig isEqualToString:@"none"]) {
+        return mask; // Zero keyboard or modifier wakeups when Zone Grids are disabled
+    }
+    if ([trig isEqualToString:@"custom"]) {
+        return mask | CGEventMaskBit(kCGEventKeyDown) | CGEventMaskBit(kCGEventKeyUp);
+    }
+    return mask | CGEventMaskBit(kCGEventFlagsChanged);
+}
+
+- (void)stopTap {
+    if (_tapSource) {
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), _tapSource, kCFRunLoopCommonModes);
+        CFRelease(_tapSource);
+        _tapSource = NULL;
+    }
+    if (_tap) {
+        CGEventTapEnable(_tap, false);
+        CFMachPortInvalidate(_tap);
+        CFRelease(_tap);
+        _tap = NULL;
+    }
+    self.activeMask = 0;
+}
+
+- (void)start {
+    if (_tap || !AXIsProcessTrusted()) return;
+    CGEventMask mask = [self desiredEventMask];
+    CFMachPortRef t = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionListenOnly,
+                                       mask, RZTapCB, (__bridge void *)self);
+    if (!t) return;
+    CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0);
+    if (src) {
+        CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes);
+    }
+    _tap = t;
+    _tapSource = src;
+    self.activeMask = mask;
+    CGEventTapEnable(_tap, true);
+    RZLog(@"event tap installed (mask=0x%llx trigger=%@)",
+          (unsigned long long)mask, RZStore.shared.trigger);
+}
+
+- (void)reloadEventTap {
+    if ([RZStore.shared.trigger isEqualToString:@"none"]) {
+        self.triggerDown = NO;
+        self.customDown = NO;
+        self.logTrig = NO;
+        [self clearCancelGrace];
+        if (self.overlayActive) [self endSessionPlacing:NO];
+    }
+    if (!_tap) return;
+    CGEventMask want = [self desiredEventMask];
+    if (want == self.activeMask) return;
+    [self stopTap];
+    [self start];
 }
 
 - (void)dropWindowRef {
     if (self.window) { CFRelease(self.window); self.window = NULL; }
 }
 
+- (void)clearCancelGrace {
+    self.cancelGraceUntil = 0;
+    self.cancelSelection = nil;
+    self.cancelHovScreen = nil;
+    self.cancelHovIndex = -1;
+}
+
+- (BOOL)captureWindowAtPoint:(CGPoint)p {
+    self.window = RZWindowAt(p);
+    if (!self.window) {
+        NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
+        if (app) {
+            AXUIElementRef appEl = AXUIElementCreateApplication(app.processIdentifier);
+            if (appEl) {
+                CFTypeRef fw = NULL;
+                if (AXUIElementCopyAttributeValue(appEl, CFSTR("AXFocusedWindow"), &fw) == kAXErrorSuccess && fw) {
+                    CGRect fwRect = CGRectZero;
+                    if (RZWindowFrameGet((AXUIElementRef)fw, &fwRect) && CGRectContainsPoint(fwRect, p)) {
+                        self.window = (AXUIElementRef)fw;
+                    } else {
+                        CFRelease(fw);
+                    }
+                }
+                CFRelease(appEl);
+            }
+        }
+    }
+    if (!self.window) return NO;
+    CGRect wf;
+    if (!RZWindowFrameGet(self.window, &wf)) {
+        [self dropWindowRef];
+        return NO;
+    }
+    self.windowStart = wf.origin;
+    self.initialWindowRect = wf;
+    self.grabOffsetY = p.y - wf.origin.y;
+    self.grabRatioX = (wf.size.width > 0)
+        ? MIN(MAX(0.0, (p.x - wf.origin.x) / wf.size.width), 1.0)
+        : 0.5;
+    self.titleGrab = (p.y - wf.origin.y) >= 0 && (p.y - wf.origin.y) <= 42 &&
+                     p.x >= wf.origin.x && p.x <= wf.origin.x + wf.size.width;
+    return YES;
+}
+
 - (void)handleType:(CGEventType)type event:(CGEventRef)event {
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
-        if (self.tap) CGEventTapEnable(self.tap, true);
+        RZLog(@"event tap re-enabled (reason=%u)", (unsigned int)type);
+        if (_tap) CGEventTapEnable(_tap, true);
         return;
     }
     CGPoint p = CGEventGetLocation(event);
@@ -668,60 +1131,64 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
     if (type == kCGEventLeftMouseDown || type == kCGEventLeftMouseDragged ||
         type == kCGEventLeftMouseUp) {
         p = RZPointerPoint(p);
+        self.lastPointer = p;
     }
 
     // Modifier state is read from EVERY event: trusting flagsChanged alone
     // misses remapped keys (e.g. 🌐fn→⌘); mouse events always carry the
     // effective modifiers.
     CGEventFlags flags = CGEventGetFlags(event);
-    BOOL customTrigger = [RZStore.shared.trigger isEqualToString:@"custom"];
+    NSString *trig = RZStore.shared.trigger;
+    BOOL trigDisabled = [trig isEqualToString:@"none"];
+    BOOL customTrigger = [trig isEqualToString:@"custom"];
     if (customTrigger && (type == kCGEventKeyDown || type == kCGEventKeyUp)) {
         NSInteger kc = (NSInteger)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
         if (kc == RZStore.shared.customKey) {
             self.customDown = (type == kCGEventKeyDown);
         }
     }
-    self.triggerDown = customTrigger ? self.customDown : ((flags & RZTriggerMask()) != 0);
+    BOOL prevTrig = self.triggerDown;
+    self.triggerDown = trigDisabled ? NO : (customTrigger ? self.customDown : ((flags & RZTriggerMask()) != 0));
     if (self.triggerDown != self.logTrig) {
         self.logTrig = self.triggerDown;
-        RZLog(@"flags: trigger=%d (raw=0x%llx)", self.triggerDown, (unsigned long long)flags);
+        if (self.mouseDownFlag && self.dragging) {
+            RZLog(@"flags: trigger=%d (raw=0x%llx)", self.triggerDown, (unsigned long long)flags);
+        }
     }
     if (!self.triggerDown && self.overlayActive) [self endSessionPlacing:NO];
 
     switch (type) {
         case kCGEventFlagsChanged:
+        case kCGEventKeyDown:
+        case kCGEventKeyUp:
+            if (self.triggerDown != prevTrig && self.mouseDownFlag && self.dragging) {
+                if (self.triggerDown) [self clearCancelGrace];
+                [self updateWithMouse:self.lastPointer];
+                [self updateSnapWithMouse:self.lastPointer];
+            }
             break;
         case kCGEventLeftMouseDown:
+            [self clearCancelGrace];
             self.mouseDownFlag = YES;
             self.dragging = NO;
             self.downPos = p;
+            self.lastPointer = p;
             self.windowMoving = NO;
             self.titleGrab = NO;
+            self.unsnapDone = NO;
+            self.initialWindowRect = CGRectZero;
+            self.grabOffsetY = 0;
+            self.grabRatioX = 0.5;
             self.loggedInactive = NO;
             self.acquireAttempts = 0;
             self.lastAcquire = 0;
+            self.lastPosProbe = 0;
+            self.shownSnapRect = NSZeroRect;
             [self dropWindowRef];
-            self.window = RZWindowAt(p);
-            if (self.window) {
-                CGPoint wp;
-                if (RZWindowPos(self.window, &wp)) {
-                    self.windowStart = wp;
-                    // Grabbed by the title strip? (top ~34px of the window)
-                    CFTypeRef szRef = NULL;
-                    CGSize wsz = CGSizeZero;
-                    if (AXUIElementCopyAttributeValue(self.window, CFSTR("AXSize"), &szRef) == kAXErrorSuccess && szRef) {
-                        AXValueGetValue((AXValueRef)szRef, kAXValueTypeCGSize, &wsz);
-                        CFRelease(szRef);
-                    }
-                    self.titleGrab = (p.y - wp.y) >= 0 && (p.y - wp.y) <= 34 &&
-                                     p.x >= wp.x && p.x <= wp.x + wsz.width;
-                    if (self.triggerDown)
-                        RZLog(@"mouseDown: window found pos=(%.0f,%.0f) titlebar=%d",
-                              wp.x, wp.y, self.titleGrab);
-                } else {
-                    [self dropWindowRef];
-                    if (self.triggerDown) RZLog(@"mouseDown: could not read window position");
-                }
+            if ([self captureWindowAtPoint:p]) {
+                if (self.triggerDown)
+                    RZLog(@"mouseDown: window found pos=(%.0f,%.0f) titlebar=%d",
+                          self.windowStart.x, self.windowStart.y, self.titleGrab);
             } else if (self.triggerDown) {
                 RZLog(@"mouseDown: no window at cursor");
             }
@@ -731,6 +1198,11 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
             if (!self.dragging && hypot(p.x - self.downPos.x, p.y - self.downPos.y) > 6)
                 self.dragging = YES;
             if (!self.dragging) break;
+            if (self.cancelGraceUntil > 0 &&
+                (CFAbsoluteTimeGetCurrent() > self.cancelGraceUntil ||
+                 hypot(p.x - self.cancelGracePos.x, p.y - self.cancelGracePos.y) > 10.0)) {
+                [self clearCancelGrace];
+            }
             // If the window wasn't acquired on mouseDown, keep retrying during
             // the drag (Rectangle's approach: 20 attempts, 0.1s apart)
             if (!self.window && self.acquireAttempts < 20) {
@@ -738,36 +1210,131 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
                 if (nowT - self.lastAcquire > 0.1) {
                     self.lastAcquire = nowT;
                     self.acquireAttempts++;
-                    self.window = RZWindowAt(p);
-                    if (self.window) {
-                        CGPoint wp;
-                        if (RZWindowPos(self.window, &wp)) {
-                            self.windowStart = wp;
-                            RZLog(@"window acquired mid-drag (attempt %ld)",
-                                  (long)self.acquireAttempts);
-                        } else {
-                            [self dropWindowRef];
-                        }
+                    if ([self captureWindowAtPoint:p]) {
+                        RZLog(@"window acquired mid-drag (attempt %ld)",
+                              (long)self.acquireAttempts);
                     }
                 }
             }
-            // Is the window actually moving? No threshold, checked on every
-            // event (Rectangle's approach): any change from the start means yes.
+            // Is the window actually moving? Continuous AX check when titlebar or trigger
+            // is held; throttled to 20 Hz for non-titlebar drags (avoids AX IPC per pixel
+            // during normal text selection / canvas dragging).
             if (!self.windowMoving && self.window) {
+                BOOL pollNow = self.titleGrab || self.triggerDown;
+                if (!pollNow) {
+                    CFAbsoluteTime nowT = CFAbsoluteTimeGetCurrent();
+                    if (nowT - self.lastPosProbe >= 0.05) {
+                        self.lastPosProbe = nowT;
+                        pollNow = YES;
+                    }
+                }
                 CGPoint now;
-                if (RZWindowPos(self.window, &now) &&
+                if (pollNow && RZWindowPos(self.window, &now) &&
                     (fabs(now.x - self.windowStart.x) > 1 || fabs(now.y - self.windowStart.y) > 1)) {
                     self.windowMoving = YES;
                     RZLog(@"window is moving (AX confirmed)");
                 }
             }
+
+            // Restore pre-snap size when unsnapping (dragging away from a snapped edge)
+            if (self.windowMoving && self.titleGrab && !self.triggerDown &&
+                !self.unsnapDone && [RZStore.shared restoreOnUnsnap] && self.window) {
+                RZWindowRecord *rec = [RZWindowHistory.shared recordForWindow:self.window];
+                if (rec && rec.restoreRect.size.width >= 100 && rec.restoreRect.size.height >= 100) {
+                    BOOL isSnapped = (fabs(self.initialWindowRect.size.width - rec.snappedRect.size.width) <= 25.0 &&
+                                      fabs(self.initialWindowRect.size.height - rec.snappedRect.size.height) <= 25.0);
+                    BOOL sizeDiffers = (fabs(rec.restoreRect.size.width - self.initialWindowRect.size.width) > 20.0 ||
+                                        fabs(rec.restoreRect.size.height - self.initialWindowRect.size.height) > 20.0);
+                    if (isSnapped && sizeDiffers) {
+                        NSScreen *scr = RZScreenAtCG(p) ?: NSScreen.mainScreen;
+                        double minTopY = scr ? RZCGFromNS(scr.visibleFrame).origin.y : 0.0;
+                        CGSize restoredSize = rec.restoreRect.size;
+                        CGRect restoredFrame = CGRectZero;
+                        CGPoint curAnchorP = p;
+                        BOOL sameWidth = (fabs(restoredSize.width - self.initialWindowRect.size.width) <= 4.0);
+                        if (sameWidth) {
+                            AXValueRef sv = AXValueCreate(kAXValueTypeCGSize, &restoredSize);
+                            if (sv) {
+                                AXUIElementSetAttributeValue(self.window, CFSTR("AXSize"), sv);
+                                CFRelease(sv);
+                            }
+                            CGRect curAfter;
+                            if (RZWindowFrameGet(self.window, &curAfter)) {
+                                restoredFrame = CGRectMake(curAfter.origin.x, curAfter.origin.y,
+                                                           restoredSize.width, restoredSize.height);
+                            } else {
+                                restoredFrame = RZUnsnapRestoredFrame(restoredSize, p,
+                                                                      self.grabRatioX, self.grabOffsetY,
+                                                                      minTopY);
+                            }
+                        } else {
+                            // Resize first, then re-read the live pointer so motion during the
+                            // target app's AX layout round-trip is not wiped out.
+                            AXValueRef sv = AXValueCreate(kAXValueTypeCGSize, &restoredSize);
+                            if (sv) {
+                                AXUIElementSetAttributeValue(self.window, CFSTR("AXSize"), sv);
+                                CFRelease(sv);
+                            }
+                            CGEventRef liveEv = CGEventCreate(NULL);
+                            if (liveEv) {
+                                curAnchorP = RZPointerPoint(CGEventGetLocation(liveEv));
+                                CFRelease(liveEv);
+                            }
+                            restoredFrame = RZUnsnapRestoredFrame(restoredSize, curAnchorP,
+                                                                  self.grabRatioX, self.grabOffsetY,
+                                                                  minTopY);
+                            CGPoint pt = restoredFrame.origin;
+                            AXValueRef pv = AXValueCreate(kAXValueTypeCGPoint, &pt);
+                            if (pv) {
+                                AXUIElementSetAttributeValue(self.window, CFSTR("AXPosition"), pv);
+                                CFRelease(pv);
+                            }
+                        }
+                        RZLog(@"unsnap: p=(%.0f,%.0f) ratio=%.2f sameW=%d -> restoring window to (%.0f, %.0f, %.0f, %.0f)",
+                              curAnchorP.x, curAnchorP.y, self.grabRatioX, sameWidth,
+                              restoredFrame.origin.x, restoredFrame.origin.y,
+                              restoredFrame.size.width, restoredFrame.size.height);
+                        self.unsnapDone = YES;
+                        self.windowStart = restoredFrame.origin;
+                        self.downPos = curAnchorP;
+                        self.grabOffsetY = curAnchorP.y - restoredFrame.origin.y;
+                        self.initialWindowRect = restoredFrame;
+                        [RZWindowHistory.shared markUnsnappedForWindow:self.window];
+                    }
+                }
+            }
+
             [self updateWithMouse:p];
             [self updateSnapWithMouse:p];
             break;
         }
         case kCGEventLeftMouseUp: {
-            BOOL place = self.overlayActive;
+            if (self.mouseDownFlag && self.dragging) {
+                if (self.triggerDown) {
+                    [self clearCancelGrace];
+                    [self updateWithMouse:p];
+                } else if (!self.overlayActive) {
+                    [self updateSnapWithMouse:p];
+                }
+            }
+            BOOL useGrace = (self.window != NULL && !self.overlayActive && !self.snapActive &&
+                             self.cancelGraceUntil > 0 &&
+                             CFAbsoluteTimeGetCurrent() <= self.cancelGraceUntil &&
+                             hypot(p.x - self.cancelGracePos.x, p.y - self.cancelGracePos.y) <= 10.0);
+            BOOL place = self.overlayActive || useGrace;
             BOOL snap = self.snapActive;
+            if (useGrace) {
+                if (self.cancelSelection) {
+                    [self.selected removeAllObjects];
+                    for (NSNumber *sid in self.cancelSelection) {
+                        self.selected[sid] = [self.cancelSelection[sid] mutableCopy];
+                    }
+                }
+                self.hovScreen = self.cancelHovScreen;
+                self.hovIndex = self.cancelHovIndex;
+                RZLog(@"grace drop: placing zone selection shortly after trigger release");
+            }
+            [self clearCancelGrace];
             self.mouseDownFlag = NO;
             self.dragging = NO;
             if (place) {
@@ -777,6 +1344,16 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
                 [self placeSnap];
             } else {
                 [self clearSnap];
+                if (self.unsnapDone && self.window) {
+                    CGRect cur;
+                    if (RZWindowFrameGet(self.window, &cur) &&
+                        (fabs(cur.size.width - self.initialWindowRect.size.width) > 10 ||
+                         fabs(cur.size.height - self.initialWindowRect.size.height) > 10)) {
+                        RZSetWindowFrame(self.window, CGRectMake(cur.origin.x, cur.origin.y,
+                                                                 self.initialWindowRect.size.width,
+                                                                 self.initialWindowRect.size.height));
+                    }
+                }
                 [self dropWindowRef];
             }
             break;
@@ -915,23 +1492,34 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
         self.snapKind = kind;
         self.snapSince = CFAbsoluteTimeGetCurrent();
     }
-    if (CFAbsoluteTimeGetCurrent() - self.snapSince < 0.12) return; // short dwell
+    NSTimeInterval snapDelay = [RZStore.shared snapDelayForScreen:screen];
+    if (snapDelay > 0.001) {
+        if (CFAbsoluteTimeGetCurrent() - self.snapSince < snapDelay) return;
+    }
 
     NSRect target = RZZoneNSRect(zone, screen);
+    NSRect padded = RZPaddedNS(target);
+    BOOL sameTarget = self.snapActive && NSEqualRects(padded, self.shownSnapRect);
     self.snapTarget = target;
     if (!self.snapActive) RZLog(@"edge snap: %@", kind);
     self.snapActive = YES;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        // Show the padded rect — the one -placeSnap will actually use. These two
-        // disagreed: the preview drew the bare zone while placement applied the
-        // gap, so the window always landed smaller than the shape shown.
-        if (self.snapActive) [RZFootprint.shared showRect:RZPaddedNS(target)];
-    });
+    if (!sameTarget) {
+        self.shownSnapRect = padded;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            // Show the padded rect — the one -placeSnap will actually use. These two
+            // disagreed: the preview drew the bare zone while placement applied the
+            // gap, so the window always landed smaller than the shape shown.
+            if (self.snapActive && NSEqualRects(self.shownSnapRect, padded)) {
+                [RZFootprint.shared showRect:padded];
+            }
+        });
+    }
 }
 
 - (void)clearSnap {
     self.snapKind = nil;
     self.snapActive = NO;
+    self.shownSnapRect = NSZeroRect;
     dispatch_async(dispatch_get_main_queue(), ^{
         [RZFootprint.shared hide];
     });
@@ -943,28 +1531,40 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
     NSRect target = self.snapTarget;
     self.snapKind = nil;
     self.snapActive = NO;
+    self.shownSnapRect = NSZeroRect;
+    CGRect targetCG = RZCGFromNS(RZPaddedNS(target));
     dispatch_async(dispatch_get_main_queue(), ^{
         [RZFootprint.shared hide];
         if (win) {
             RZLog(@"edge snap placed: %@", NSStringFromRect(target));
-            RZSetWindowFrame(win, RZCGFromNS(RZPaddedNS(target)));
+            RZSnapWindowAndRecord(win, targetCG);
             CFRelease(win);
         }
     });
 }
 
 - (void)endSessionPlacing:(BOOL)place {
-    AXUIElementRef win = self.window; // transfer ownership to the block
-    self.window = NULL;
+    AXUIElementRef win = NULL;
     NSDictionary *sel = [self.selected copy];
     NSScreen *hs = self.hovScreen;
     NSInteger hi = self.hovIndex;
+
+    if (place || !self.mouseDownFlag) {
+        win = self.window; // transfer ownership to the block
+        self.window = NULL;
+        self.windowMoving = NO;
+    } else {
+        self.cancelSelection = sel;
+        self.cancelHovScreen = hs;
+        self.cancelHovIndex = hi;
+        self.cancelGracePos = self.lastPointer;
+        self.cancelGraceUntil = CFAbsoluteTimeGetCurrent() + 0.12;
+    }
 
     self.overlayActive = NO;
     [self.selected removeAllObjects];
     self.hovScreen = nil;
     self.hovIndex = -1;
-    self.windowMoving = NO;
 
     dispatch_async(dispatch_get_main_queue(), ^{
         [RZOverlay.shared hide];
@@ -993,7 +1593,10 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
             }
             RZLog(@"dropped: place=%d selection=%@ target=%@", has,
                   sel.count ? sel : @"(hover)", has ? NSStringFromRect(uni) : @"-");
-            if (has) RZSetWindowFrame(win, RZCGFromNS(RZPaddedNS(uni)));
+            if (has) {
+                CGRect targetCG = RZCGFromNS(RZPaddedNS(uni));
+                RZSnapWindowAndRecord(win, targetCG);
+            }
         }
         if (win) CFRelease(win);
     });
@@ -1014,6 +1617,7 @@ static NSArray<NSArray *> *RZActions(void) {
     return @[
         @[@"maximize",  @"Maximize (fill visible area)"],
         @[@"almostMax", @"Almost maximize (~90%, centered)"],
+        @[@"restore",   @"Restore (previous size / position)"],
         @[@"displayNext", @"Move to next display"],
         @[@"grid21", @"Half cell (2×1)"],
         @[@"grid31", @"Third cell (3×1)"],
@@ -1157,7 +1761,8 @@ static OSStatus RZHotKeyHandler(EventHandlerCallRef next, EventRef event, void *
     NSInteger idx = (same && self.lastIndex >= 0) ? (self.lastIndex + (fwd ? 1 : -1) + n) % n
                                                   : (fwd ? 0 : n - 1);
     NSScreen *screen = [self screenOf:win];
-    RZSetWindowFrame(win, RZCGFromNS(RZPaddedNS(RZZoneNSRect(zones[idx], screen))));
+    CGRect targetCG = RZCGFromNS(RZPaddedNS(RZZoneNSRect(zones[idx], screen)));
+    RZSnapWindowAndRecord(win, targetCG);
     if (self.lastWin) CFRelease(self.lastWin);
     self.lastWin = (AXUIElementRef)CFRetain(win);
     self.lastIndex = idx;
@@ -1170,8 +1775,28 @@ static OSStatus RZHotKeyHandler(EventHandlerCallRef next, EventRef event, void *
 
     if ([actionID isEqualToString:@"maximize"]) {
         NSScreen *screen = [self screenOf:win];
-        RZSetWindowFrame(win, RZCGFromNS(RZPaddedNS(screen.visibleFrame)));
+        CGRect targetCG = RZCGFromNS(RZPaddedNS(screen.visibleFrame));
+        RZSnapWindowAndRecord(win, targetCG);
         [self resetCycle];
+    } else if ([actionID isEqualToString:@"restore"]) {
+        RZWindowRecord *rec = [RZWindowHistory.shared recordForWindow:win];
+        if (rec && rec.restoreRect.size.width >= 50 && rec.restoreRect.size.height >= 50) {
+            CGRect dst = rec.restoreRect;
+            CGPoint mid = CGPointMake(CGRectGetMidX(dst), CGRectGetMidY(dst));
+            if (!RZScreenAtCG(mid)) {
+                NSScreen *fallback = [self screenOf:win] ?: NSScreen.screens.firstObject;
+                if (fallback) {
+                    CGRect vf = RZCGFromNS(fallback.visibleFrame);
+                    dst.size.width = MIN(dst.size.width, vf.size.width);
+                    dst.size.height = MIN(dst.size.height, vf.size.height);
+                    dst.origin.x = MAX(vf.origin.x, MIN(dst.origin.x, CGRectGetMaxX(vf) - dst.size.width));
+                    dst.origin.y = MAX(vf.origin.y, MIN(dst.origin.y, CGRectGetMaxY(vf) - dst.size.height));
+                }
+            }
+            RZSetWindowFrame(win, dst);
+            [RZWindowHistory.shared removeRecordForWindow:win];
+            [self resetCycle];
+        }
     } else if ([actionID isEqualToString:@"displayNext"]) {
         // Move the window to the next display, preserving its relative position
         NSArray<NSScreen *> *screens = NSScreen.screens;
@@ -1190,6 +1815,7 @@ static OSStatus RZHotKeyHandler(EventHandlerCallRef next, EventRef event, void *
                 RZSetWindowFrame(win, CGRectMake(nvf.origin.x + rx * nvf.size.width,
                                                  nvf.origin.y + ry * nvf.size.height,
                                                  rw * nvf.size.width, rh * nvf.size.height));
+                [RZWindowHistory.shared markUnsnappedForWindow:win];
             }
         }
         [self resetCycle];
@@ -1197,7 +1823,8 @@ static OSStatus RZHotKeyHandler(EventHandlerCallRef next, EventRef event, void *
         // Almost maximize: ~90% of the visible area, centered
         NSScreen *screen = [self screenOf:win];
         NSRect vf = screen.visibleFrame;
-        RZSetWindowFrame(win, RZCGFromNS(NSInsetRect(vf, vf.size.width * 0.05, vf.size.height * 0.05)));
+        CGRect targetCG = RZCGFromNS(NSInsetRect(vf, vf.size.width * 0.05, vf.size.height * 0.05));
+        RZSnapWindowAndRecord(win, targetCG);
         [self resetCycle];
     } else if ([actionID isEqualToString:@"cycleNext"] || [actionID isEqualToString:@"cyclePrev"]) {
         [self cycleWindow:win zones:[RZStore.shared activeForScreen:[self screenOf:win]].zones
@@ -1244,7 +1871,8 @@ static OSStatus RZHotKeyHandler(EventHandlerCallRef next, EventRef event, void *
         NSArray *zones = [RZStore.shared activeForScreen:[self screenOf:win]].zones;
         if (idx >= 0 && idx < (NSInteger)zones.count) {
             NSScreen *screen = [self screenOf:win];
-            RZSetWindowFrame(win, RZCGFromNS(RZPaddedNS(RZZoneNSRect(zones[idx], screen))));
+            CGRect targetCG = RZCGFromNS(RZPaddedNS(RZZoneNSRect(zones[idx], screen)));
+            RZSnapWindowAndRecord(win, targetCG);
             if (self.lastWin) CFRelease(self.lastWin);
             self.lastWin = (AXUIElementRef)CFRetain(win);
             self.lastIndex = idx;
@@ -1420,17 +2048,17 @@ static OSStatus RZHotKeyHandler(EventHandlerCallRef next, EventRef event, void *
 @class RZApp;
 static RZApp *gApp;
 
-@interface RZDisplaysUI : NSObject
-+ (instancetype)shared;
-- (NSView *)viewRefreshed;
-- (void)refresh;
-@end
-
-@interface RZSnappingUI : NSObject
+@interface RZMonitorsUI : NSObject
 + (instancetype)shared;
 - (NSView *)viewRefreshed;
 - (void)refresh;
 - (void)selectDisplayID:(NSString *)dID;
+@end
+
+@interface RZGeneralUI : NSObject
++ (instancetype)shared;
+- (NSView *)viewRefreshed;
+- (void)refresh;
 @end
 
 @interface RZSettings : NSObject
@@ -1450,8 +2078,12 @@ static RZApp *gApp;
 @property (nonatomic, strong) NSPopUpButton *usePopup;
 @property (nonatomic, strong) NSButton *saveButton;
 @property (nonatomic, strong) RZTemplate *editing;
+@property (nonatomic, strong) NSPopUpButton *triggerPopup;
+@property (nonatomic, strong) NSButton *chooseKeyButton;
+@property (nonatomic, strong) id keyMonitor;
 + (instancetype)shared;
 - (NSView *)viewRefreshed;
+- (void)cancelRecording;
 @end
 
 @interface RZApp : NSObject <NSApplicationDelegate>
@@ -1483,32 +2115,62 @@ static RZApp *gApp;
     // The gap is global, not part of a template, so it is filled here rather than in
     // loadEditing: reloading it on every template action wiped a value being typed.
     self.gapField.integerValue = RZStore.shared.gap;
+    [self refreshTriggerControls];
     return self.view;
 }
 
 - (void)build {
-    // Window height is computed from content: a fixed height used to clip the
-    // help text under the canvas into "little blue dots".
-    CGFloat W0 = 840, pad0 = 12;
+    // Window height is computed cleanly while capping the grid canvas so all Settings tabs
+    // share one balanced size without blank gaps beneath shorter tabs.
+    CGFloat W0 = 920, pad0 = 22;
     NSSize vfs = NSScreen.screens.firstObject.visibleFrame.size;
-    CGFloat ch0 = (W0 - 2 * pad0) * (vfs.height / MAX(vfs.width, 1));
-    NSRect frame = NSMakeRect(0, 0, W0, ch0 + 154);
+    CGFloat maxCanvasH = 376;
+    CGFloat cw0 = MIN(W0 - 2 * pad0, floor(maxCanvasH * (vfs.width / MAX(vfs.height, 1))));
+    CGFloat ch0 = floor(cw0 * (vfs.height / MAX(vfs.width, 1)));
+    CGFloat frameH = MAX(560, ch0 + 184);
+    NSRect frame = NSMakeRect(0, 0, W0, frameH);
     NSView *c = [[RZFlippedView alloc] initWithFrame:frame];
     c.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
-    CGFloat W = frame.size.width, pad = 12;
+    CGFloat W = frame.size.width, pad = pad0;
 
     CGFloat y = 12;
+    NSTextField *trigDesc = [NSTextField labelWithString:@"Zone Grids (Optional): Hold a modifier key while dragging to reveal and sweep across this grid."];
+    trigDesc.font = [NSFont systemFontOfSize:11];
+    trigDesc.textColor = NSColor.secondaryLabelColor;
+    trigDesc.frame = NSMakeRect(pad, y, W - 2 * pad, 16);
+    [c addSubview:trigDesc];
+    y += 18;
+
+    NSTextField *trigLabel = [NSTextField labelWithString:@"Trigger Key:"];
+    trigLabel.font = [NSFont boldSystemFontOfSize:12];
+    trigLabel.frame = NSMakeRect(pad, y + 2, 85, 20);
+    [c addSubview:trigLabel];
+
+    self.triggerPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(pad + 85, y, 164, 26) pullsDown:NO];
+    [self.triggerPopup addItemsWithTitles:@[@"⌘ Command", @"⌥ Option", @"⌃ Control", @"🌐 fn (Globe)", @"Custom key…", @"Disabled (Off)"]];
+    self.triggerPopup.target = self;
+    self.triggerPopup.action = @selector(triggerPopupChanged:);
+    [c addSubview:self.triggerPopup];
+
+    self.chooseKeyButton = [NSButton buttonWithTitle:@"Choose Key" target:self action:@selector(recordCustomKey:)];
+    self.chooseKeyButton.bezelStyle = NSBezelStyleRounded;
+    self.chooseKeyButton.frame = NSMakeRect(pad + 256, y - 1, 100, 26);
+    self.chooseKeyButton.hidden = YES;
+    [c addSubview:self.chooseKeyButton];
+
+    y += 32;
+
     self.popup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(pad, y, 180, 26) pullsDown:NO];
     self.popup.target = self;
     self.popup.action = @selector(templatePicked);
     [c addSubview:self.popup];
 
-    self.nameField = [[NSTextField alloc] initWithFrame:NSMakeRect(pad + 188, y + 1, 170, 24)];
+    self.nameField = [[NSTextField alloc] initWithFrame:NSMakeRect(pad + 188, y + 1, 180, 24)];
     self.nameField.placeholderString = @"Template name";
     [c addSubview:self.nameField];
 
-    CGFloat bx = pad + 366;
+    CGFloat bx = pad + 376;
     for (NSArray *def in @[@[@"New Template", NSStringFromSelector(@selector(newTemplate))],
                            @[@"Duplicate", NSStringFromSelector(@selector(copyTemplate))],
                            @[@"Delete Template", NSStringFromSelector(@selector(deleteTemplate))]]) {
@@ -1521,11 +2183,11 @@ static RZApp *gApp;
         bx += bf.size.width + 6;
     }
 
-    // Canvas: aspect ratio of the main screen
-    NSSize vf = NSScreen.screens.firstObject.visibleFrame.size;
-    CGFloat cw = W - 2 * pad;
-    CGFloat ch = cw * (vf.height / MAX(vf.width, 1));
-    self.canvas = [[RZEditorCanvas alloc] initWithFrame:NSMakeRect(pad, y + 36, cw, ch)];
+    // Canvas: aspect ratio of the main screen, centered at balanced max height
+    CGFloat cw = cw0;
+    CGFloat ch = ch0;
+    CGFloat cx = floor((W - cw) / 2.0);
+    self.canvas = [[RZEditorCanvas alloc] initWithFrame:NSMakeRect(cx, y + 36, cw, ch)];
     self.canvas.zones = [NSMutableArray array];
     self.canvas.selectedZone = -1;
     [c addSubview:self.canvas];
@@ -1691,6 +2353,70 @@ static RZApp *gApp;
     RZLog(@"gap set to %ld px", (long)gap);
 }
 
+- (void)triggerPopupChanged:(NSPopUpButton *)sender {
+    NSArray *keys = @[@"cmd", @"alt", @"ctrl", @"fn", @"custom", @"none"];
+    NSInteger idx = sender.indexOfSelectedItem;
+    if (idx < 0 || idx >= (NSInteger)keys.count) return;
+    NSString *k = keys[(NSUInteger)idx];
+    if ([k isEqualToString:@"custom"]) {
+        self.chooseKeyButton.hidden = NO;
+        if (RZStore.shared.customKey <= 0) {
+            [self recordCustomKey:self.chooseKeyButton];
+            return;
+        }
+    } else {
+        self.chooseKeyButton.hidden = YES;
+    }
+    RZStore.shared.trigger = k;
+    [RZStore.shared save];
+    [RZDrag.shared reloadEventTap];
+}
+
+- (void)recordCustomKey:(NSButton *)sender {
+    sender.title = @"press a key…";
+    if (self.keyMonitor) [NSEvent removeMonitor:self.keyMonitor];
+    __weak typeof(self) ws = self;
+    self.keyMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *e) {
+        [ws captureCustomKey:e button:sender];
+        return nil;
+    }];
+}
+
+- (void)captureCustomKey:(NSEvent *)e button:(NSButton *)b {
+    if (self.keyMonitor) { [NSEvent removeMonitor:self.keyMonitor]; self.keyMonitor = nil; }
+    b.title = @"Choose Key";
+    if (e.keyCode != 53) { // Escape = cancel
+        RZStore.shared.customKey = e.keyCode;
+        RZStore.shared.trigger = @"custom";
+        [RZStore.shared save];
+        [RZDrag.shared reloadEventTap];
+    }
+    [self refreshTriggerControls];
+}
+
+- (void)cancelRecording {
+    if (self.keyMonitor) {
+        [NSEvent removeMonitor:self.keyMonitor];
+        self.keyMonitor = nil;
+    }
+    [self refreshTriggerControls];
+}
+
+- (void)refreshTriggerControls {
+    NSArray *keys = @[@"cmd", @"alt", @"ctrl", @"fn", @"custom", @"none"];
+    NSUInteger idx = [keys indexOfObject:RZStore.shared.trigger];
+    if (idx == NSNotFound) idx = 0;
+    [self.triggerPopup selectItemAtIndex:(NSInteger)idx];
+    if ([RZStore.shared.trigger isEqualToString:@"custom"]) {
+        self.chooseKeyButton.hidden = NO;
+        self.chooseKeyButton.title = RZStore.shared.customKey > 0
+            ? [NSString stringWithFormat:@"Key: %@", RZKeyName((int)RZStore.shared.customKey)]
+            : @"Choose Key";
+    } else {
+        self.chooseKeyButton.hidden = YES;
+    }
+}
+
 - (void)templatePicked {
     NSInteger i = self.popup.indexOfSelectedItem;
     if (i < 0 || i >= (NSInteger)RZStore.shared.templates.count) return;
@@ -1720,7 +2446,7 @@ static RZApp *gApp;
     [self reloadPopup];
     [self loadEditing];
     [gApp rebuildMenu];
-    [RZDisplaysUI.shared refresh];
+    [RZMonitorsUI.shared refresh];
 }
 
 - (void)copyTemplate {
@@ -1730,7 +2456,7 @@ static RZApp *gApp;
     [self reloadPopup];
     [self loadEditing];
     [gApp rebuildMenu];
-    [RZDisplaysUI.shared refresh];
+    [RZMonitorsUI.shared refresh];
 }
 
 - (void)deleteTemplate {
@@ -1739,7 +2465,7 @@ static RZApp *gApp;
     [self reloadPopup];
     [self loadEditing];
     [gApp rebuildMenu];
-    [RZDisplaysUI.shared refresh];
+    [RZMonitorsUI.shared refresh];
 }
 
 - (void)addZone {
@@ -1815,7 +2541,7 @@ static RZApp *gApp;
     [self clearDirty];
     [self syncUsePopup];
     [gApp rebuildMenu];
-    [RZDisplaysUI.shared refresh];
+    [RZMonitorsUI.shared refresh];
 }
 
 @end
@@ -1925,10 +2651,10 @@ static RZApp *gApp;
 
 - (void)build {
     NSArray *actions = RZActions();
-    CGFloat rowH = 30;
-    const CGFloat width = 840;
-    const CGFloat labelW = 278, miniW = 36, comboW = 140, clearW = 32;
-    const CGFloat labelToMini = 4, miniToCombo = 8, comboToClear = 6;
+    CGFloat rowH = 31;
+    const CGFloat width = 920;
+    const CGFloat labelW = 290, miniW = 38, comboW = 150, clearW = 32;
+    const CGFloat labelToMini = 8, miniToCombo = 10, comboToClear = 8;
     const CGFloat contentW = labelW + labelToMini + miniW + miniToCombo
                            + comboW + comboToClear + clearW;
     const CGFloat left    = round((width - contentW) / 2);
@@ -1936,7 +2662,7 @@ static RZApp *gApp;
     const CGFloat comboX  = miniX + miniW + miniToCombo;
     const CGFloat clearX  = comboX + comboW + comboToClear;
 
-    NSView *c = [[RZFlippedView alloc] initWithFrame:NSMakeRect(0, 0, width, 520)];
+    NSView *c = [[RZFlippedView alloc] initWithFrame:NSMakeRect(0, 0, width, 560)];
     c.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
     CGFloat y = 20;
@@ -1959,6 +2685,7 @@ static RZApp *gApp;
 
         if (([aid hasPrefix:@"grid"] && aid.length == 6) ||
             [aid isEqualToString:@"maximize"] || [aid isEqualToString:@"almostMax"] ||
+            [aid isEqualToString:@"restore"] ||
             [aid isEqualToString:@"twoThirds"] || [aid isEqualToString:@"displayNext"] ||
             [aid isEqualToString:@"cornerHop"]) {
             RZMiniGridView *mini = [[RZMiniGridView alloc] initWithFrame:NSMakeRect(miniX, y + 2, miniW, 22)];
@@ -1974,6 +2701,9 @@ static RZApp *gApp;
                 mini.cols = 3;
                 mini.rows = 1;
                 mini.fillSpan = 2;
+            } else if ([aid isEqualToString:@"restore"]) {
+                mini.cols = 0;
+                mini.fillInset = 0.25;
             } else {
                 mini.cols = 0;
                 mini.fillInset = [aid isEqualToString:@"maximize"] ? 0.04 : 0.15;
@@ -2045,289 +2775,73 @@ static RZApp *gApp;
 
 @end
 
-#pragma mark - Displays UI
+#pragma mark - Monitors UI
 
-@interface RZDisplaysUI ()
-@property (nonatomic, strong) NSView *view;
-@property (nonatomic, strong) NSPopUpButton *landscapePopup;
-@property (nonatomic, strong) NSPopUpButton *portraitPopup;
-@property (nonatomic, strong) NSView *monitorsContainer;
-@property (nonatomic, strong) NSMutableArray<NSPopUpButton *> *monitorPopups;
-@property (nonatomic, strong) NSMutableArray<NSString *> *monitorDisplayIDs;
-@end
+typedef NS_ENUM(NSInteger, RZScreenDragMode) {
+    RZScreenDragNone = 0,
+    RZScreenDragEdgeHandle,
+    RZScreenDragBoxHandle,
+    RZScreenDragBoxMove,
+    RZScreenDragBoxDraw
+};
 
-@implementation RZDisplaysUI
-
-+ (instancetype)shared {
-    static RZDisplaysUI *s;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        s = [RZDisplaysUI new];
-        s.monitorPopups = [NSMutableArray array];
-        s.monitorDisplayIDs = [NSMutableArray array];
-    });
-    return s;
-}
-
-- (NSView *)viewRefreshed {
-    if (!self.view) [self build];
-    [self refresh];
-    return self.view;
-}
-
-- (void)build {
-    const CGFloat width = 840;
-    const CGFloat contentW = 560;
-    const CGFloat left = round((width - contentW) / 2);
-
-    NSView *c = [[RZFlippedView alloc] initWithFrame:NSMakeRect(0, 0, width, 520)];
-    c.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-
-    CGFloat y = 20;
-
-    NSTextField *title = [NSTextField labelWithString:@"Default Templates by Orientation"];
-    title.font = [NSFont boldSystemFontOfSize:13];
-    title.frame = NSMakeRect(left, y, contentW, 20);
-    [c addSubview:title];
-    y += 24;
-
-    NSTextField *desc = [NSTextField wrappingLabelWithString:
-        @"Connected monitors automatically use these templates by default based on their orientation."];
-    desc.font = [NSFont systemFontOfSize:11];
-    desc.textColor = NSColor.secondaryLabelColor;
-    desc.frame = NSMakeRect(left, y, contentW, 28);
-    [c addSubview:desc];
-    y += 34;
-
-    NSTextField *lLabel = [NSTextField labelWithString:@"Landscape displays:"];
-    lLabel.font = [NSFont systemFontOfSize:12];
-    lLabel.frame = NSMakeRect(left, y + 4, 160, 20);
-    [c addSubview:lLabel];
-
-    self.landscapePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(left + 170, y, 260, 26) pullsDown:NO];
-    self.landscapePopup.target = self;
-    self.landscapePopup.action = @selector(landscapeDefaultChanged:);
-    [c addSubview:self.landscapePopup];
-    y += 34;
-
-    NSTextField *pLabel = [NSTextField labelWithString:@"Portrait displays:"];
-    pLabel.font = [NSFont systemFontOfSize:12];
-    pLabel.frame = NSMakeRect(left, y + 4, 160, 20);
-    [c addSubview:pLabel];
-
-    self.portraitPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(left + 170, y, 260, 26) pullsDown:NO];
-    self.portraitPopup.target = self;
-    self.portraitPopup.action = @selector(portraitDefaultChanged:);
-    [c addSubview:self.portraitPopup];
-    y += 38;
-
-    NSBox *sep = [[NSBox alloc] initWithFrame:NSMakeRect(left, y, contentW, 1)];
-    sep.boxType = NSBoxSeparator;
-    [c addSubview:sep];
-    y += 20;
-
-    NSTextField *mTitle = [NSTextField labelWithString:@"Connected Monitors (Custom Sizing)"];
-    mTitle.font = [NSFont boldSystemFontOfSize:13];
-    mTitle.frame = NSMakeRect(left, y, contentW, 20);
-    [c addSubview:mTitle];
-    y += 24;
-
-    NSTextField *mDesc = [NSTextField wrappingLabelWithString:
-        @"Assign custom snap sizings to specific monitors. RectZones remembers these per-monitor settings across reconnects and port changes."];
-    mDesc.font = [NSFont systemFontOfSize:11];
-    mDesc.textColor = NSColor.secondaryLabelColor;
-    mDesc.frame = NSMakeRect(left, y, contentW, 28);
-    [c addSubview:mDesc];
-    y += 34;
-
-    self.monitorsContainer = [[RZFlippedView alloc] initWithFrame:NSMakeRect(left, y, contentW, 240)];
-    [c addSubview:self.monitorsContainer];
-
-    self.view = c;
-}
-
-- (void)refresh {
-    if (!self.view) return;
-
-    // Landscape popup
-    [self.landscapePopup removeAllItems];
-    NSInteger lSel = 0;
-    for (NSUInteger i = 0; i < RZStore.shared.templates.count; i++) {
-        RZTemplate *t = RZStore.shared.templates[i];
-        [self.landscapePopup addItemWithTitle:t.name];
-        if ([t.uuid isEqualToString:RZStore.shared.activeUUID]) lSel = (NSInteger)i;
+static NSString *RZShortSnapLabel(NSString *action, NSDictionary *rect) {
+    if (RZIsDisabledAction(action)) return @"—";
+    if ([action isEqualToString:@"maximize"])        return @"Max";
+    if ([action isEqualToString:@"leftHalf"])        return @"L ½";
+    if ([action isEqualToString:@"rightHalf"])       return @"R ½";
+    if ([action isEqualToString:@"topHalf"])         return @"T ½";
+    if ([action isEqualToString:@"bottomHalf"])      return @"B ½";
+    if ([action isEqualToString:@"leftThird"])       return @"L ⅓";
+    if ([action isEqualToString:@"centerThird"])     return @"C ⅓";
+    if ([action isEqualToString:@"rightThird"])      return @"R ⅓";
+    if ([action isEqualToString:@"leftTwoThirds"])   return @"L ⅔";
+    if ([action isEqualToString:@"rightTwoThirds"])  return @"R ⅔";
+    if ([action isEqualToString:@"topThird"])        return @"T ⅓";
+    if ([action isEqualToString:@"topTwoThirds"])    return @"T ⅔";
+    if ([action isEqualToString:@"bottomThird"])     return @"B ⅓";
+    if ([action isEqualToString:@"bottomTwoThirds"]) return @"B ⅔";
+    if ([action isEqualToString:@"quarters"])        return @"¼";
+    if ([action isEqualToString:@"tlQuarter"])       return @"↖¼";
+    if ([action isEqualToString:@"trQuarter"])       return @"↗¼";
+    if ([action isEqualToString:@"blQuarter"])       return @"↙¼";
+    if ([action isEqualToString:@"brQuarter"])       return @"↘¼";
+    if ([action isEqualToString:@"halves"])          return @"½";
+    if ([action isEqualToString:@"template"])        return @"Grid";
+    if ([action isEqualToString:@"thirds"])          return @"⅓/⅔";
+    if (rect) {
+        NSInteger w = (NSInteger)llround([rect[@"w"] doubleValue] * 100.0);
+        NSInteger h = (NSInteger)llround([rect[@"h"] doubleValue] * 100.0);
+        return [NSString stringWithFormat:@"%ld×%ld", (long)w, (long)h];
     }
-    [self.landscapePopup selectItemAtIndex:lSel];
-
-    // Portrait popup
-    [self.portraitPopup removeAllItems];
-    NSString *activeName = RZStore.shared.active.name;
-    [self.portraitPopup addItemWithTitle:[NSString stringWithFormat:@"(Same as Landscape: %@)", activeName]];
-    [self.portraitPopup.menu addItem:NSMenuItem.separatorItem];
-    NSInteger pSel = 0;
-    for (NSUInteger i = 0; i < RZStore.shared.templates.count; i++) {
-        RZTemplate *t = RZStore.shared.templates[i];
-        [self.portraitPopup addItemWithTitle:t.name];
-        if (RZStore.shared.activePortraitUUID &&
-            [t.uuid isEqualToString:RZStore.shared.activePortraitUUID]) {
-            pSel = (NSInteger)(i + 2); // after item 0 and separator
-        }
-    }
-    [self.portraitPopup selectItemAtIndex:pSel];
-
-    // Connected monitors
-    [self.monitorsContainer.subviews makeObjectsPerformSelector:@selector(removeFromSuperview)];
-    [self.monitorPopups removeAllObjects];
-    [self.monitorDisplayIDs removeAllObjects];
-
-    NSArray<NSScreen *> *screens = NSScreen.screens;
-    if (!screens.count) {
-        NSTextField *none = [NSTextField labelWithString:@"No displays detected."];
-        none.font = [NSFont systemFontOfSize:12];
-        none.textColor = NSColor.secondaryLabelColor;
-        none.frame = NSMakeRect(0, 10, 200, 20);
-        [self.monitorsContainer addSubview:none];
-        return;
-    }
-
-    CGFloat rowH = 48;
-    CGFloat curY = 0;
-
-    for (NSUInteger i = 0; i < screens.count; i++) {
-        NSScreen *s = screens[i];
-        NSString *dispID = RZDisplayIDForScreen(s);
-        [self.monitorDisplayIDs addObject:dispID];
-
-        BOOL isPortrait = RZFrameIsPortrait(s.frame);
-        BOOL isPrimary = (s == NSScreen.screens.firstObject);
-        NSString *dName = RZDisplayNameForScreen(s, i);
-
-        NSTextField *icon = [NSTextField labelWithString:@"🖥"];
-        icon.font = [NSFont systemFontOfSize:18];
-        icon.frame = NSMakeRect(0, curY + 6, 26, 26);
-        [self.monitorsContainer addSubview:icon];
-
-        NSString *orientStr = isPortrait ? @"Portrait" : @"Landscape";
-        NSString *det = [NSString stringWithFormat:@"%@%@ · %.0f×%.0f",
-                         isPrimary ? @"Primary display · " : @"",
-                         orientStr, s.frame.size.width, s.frame.size.height];
-
-        NSTextField *nLabel = [NSTextField labelWithString:dName];
-        nLabel.font = [NSFont boldSystemFontOfSize:12];
-        nLabel.frame = NSMakeRect(30, curY + 2, 250, 18);
-        [self.monitorsContainer addSubview:nLabel];
-
-        NSTextField *dLabel = [NSTextField labelWithString:det];
-        dLabel.font = [NSFont systemFontOfSize:10];
-        dLabel.textColor = NSColor.secondaryLabelColor;
-        dLabel.frame = NSMakeRect(30, curY + 20, 250, 16);
-        [self.monitorsContainer addSubview:dLabel];
-
-        NSPopUpButton *mp = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(286, curY + 6, 155, 26) pullsDown:NO];
-        mp.tag = (NSInteger)i;
-        mp.target = self;
-        mp.action = @selector(monitorPopupChanged:);
-
-        RZTemplate *defaultT = isPortrait
-            ? (RZStore.shared.activePortraitUUID ? [RZStore.shared findUUID:RZStore.shared.activePortraitUUID] : RZStore.shared.active)
-            : RZStore.shared.active;
-        NSString *defTitle = [NSString stringWithFormat:@"Default (%@: %@)", orientStr, defaultT ? defaultT.name : @"Halves"];
-        [mp addItemWithTitle:defTitle];
-        [mp.menu addItem:NSMenuItem.separatorItem];
-
-        NSString *customUUID = [RZStore.shared customTemplateUUIDForDisplayID:dispID];
-        NSInteger mSel = 0;
-        for (NSUInteger ti = 0; ti < RZStore.shared.templates.count; ti++) {
-            RZTemplate *t = RZStore.shared.templates[ti];
-            [mp addItemWithTitle:t.name];
-            if (customUUID && [t.uuid isEqualToString:customUUID]) {
-                mSel = (NSInteger)(ti + 2);
-            }
-        }
-        [mp selectItemAtIndex:mSel];
-
-        [self.monitorsContainer addSubview:mp];
-        [self.monitorPopups addObject:mp];
-
-        BOOL hasCustomSnap = ([RZStore.shared customSnappingForDisplayID:dispID] != nil);
-        NSButton *snapBtn = [NSButton buttonWithTitle:hasCustomSnap ? @"● Snapping…" : @"Snapping…"
-                                               target:self
-                                               action:@selector(customizeSnappingClicked:)];
-        snapBtn.bezelStyle = NSBezelStyleRounded;
-        snapBtn.tag = (NSInteger)i;
-        snapBtn.toolTip = hasCustomSnap ? @"Custom snapping is active for this display. Click to edit." : @"Inheriting orientation default. Click to customize.";
-        snapBtn.frame = NSMakeRect(448, curY + 6, 112, 26);
-        [self.monitorsContainer addSubview:snapBtn];
-
-        curY += rowH;
-    }
+    return @"Cust";
 }
-
-- (void)customizeSnappingClicked:(NSButton *)sender {
-    NSInteger sIdx = sender.tag;
-    if (sIdx < 0 || sIdx >= (NSInteger)self.monitorDisplayIDs.count) return;
-    NSString *dispID = self.monitorDisplayIDs[(NSUInteger)sIdx];
-    [RZSettings.shared openToTab:@"snapping"];
-    [RZSnappingUI.shared selectDisplayID:dispID];
-}
-
-- (void)landscapeDefaultChanged:(NSPopUpButton *)sender {
-    NSInteger idx = sender.indexOfSelectedItem;
-    if (idx >= 0 && idx < (NSInteger)RZStore.shared.templates.count) {
-        RZStore.shared.activeUUID = RZStore.shared.templates[idx].uuid;
-        [RZStore.shared save];
-        [RZHotkeys.shared resetCycle];
-        [self refresh];
-        [gApp rebuildMenu];
-    }
-}
-
-- (void)portraitDefaultChanged:(NSPopUpButton *)sender {
-    NSInteger idx = sender.indexOfSelectedItem;
-    if (idx == 0) {
-        RZStore.shared.activePortraitUUID = nil; // Same as landscape
-    } else {
-        NSInteger tIdx = idx - 2;
-        if (tIdx >= 0 && tIdx < (NSInteger)RZStore.shared.templates.count) {
-            RZStore.shared.activePortraitUUID = RZStore.shared.templates[tIdx].uuid;
-        }
-    }
-    [RZStore.shared save];
-    [RZHotkeys.shared resetCycle];
-    [self refresh];
-    [gApp rebuildMenu];
-}
-
-- (void)monitorPopupChanged:(NSPopUpButton *)sender {
-    NSInteger sIdx = sender.tag;
-    if (sIdx < 0 || sIdx >= (NSInteger)self.monitorDisplayIDs.count) return;
-    NSString *dispID = self.monitorDisplayIDs[(NSUInteger)sIdx];
-    NSInteger itemIdx = sender.indexOfSelectedItem;
-    if (itemIdx == 0) {
-        [RZStore.shared setTemplateUUID:nil forDisplayID:dispID];
-    } else {
-        NSInteger tIdx = itemIdx - 2;
-        if (tIdx >= 0 && tIdx < (NSInteger)RZStore.shared.templates.count) {
-            NSString *tUUID = RZStore.shared.templates[tIdx].uuid;
-            [RZStore.shared setTemplateUUID:tUUID forDisplayID:dispID];
-        }
-    }
-    [RZHotkeys.shared resetCycle];
-    [self refresh];
-    [gApp rebuildMenu];
-}
-
-@end
-
-#pragma mark - Snapping UI
 
 @interface RZInteractiveScreenView : RZFlippedView
 @property (nonatomic) BOOL isPortrait;
 @property (nonatomic) CGFloat aspectRatio;
 @property (nonatomic, copy) NSString *selectedArea;
+@property (nonatomic, copy) NSString *hoveredArea;
+@property (nonatomic, strong) NSTrackingArea *trackingArea;
 @property (nonatomic, copy) void (^onAreaSelected)(NSString *area);
+@property (nonatomic, copy) void (^onAreaHovered)(NSString *area);
+@property (nonatomic, copy) void (^onAreaMenuRequested)(NSString *area, NSPoint location);
+@property (nonatomic, copy) void (^onCustomRectDrawn)(NSString *area, NSRect normRect);
+@property (nonatomic, copy) void (^onEdgeBarsChanged)(NSString *edge, NSArray<NSDictionary *> *bars, NSString *selectID);
 @property (nonatomic, strong) NSDictionary *snapping;
 @property (nonatomic, strong) NSArray *templateZones;
+
+// Dragging state (footprint box or edge bar divider/endpoint)
+@property (nonatomic) RZScreenDragMode dragMode;
+@property (nonatomic) NSPoint dragStartPoint;
+@property (nonatomic) NSRect dragInitialNormRect;
+@property (nonatomic) NSRect liveDragRect;
+@property (nonatomic) NSInteger dragBoxHandleIdx; // 0:TL 1:T 2:TR 3:R 4:BR 5:B 6:BL 7:L
+@property (nonatomic, copy) NSString *dragEdge;
+@property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *liveEdgeBars;
+@property (nonatomic) NSInteger dragBarIdx;
+@property (nonatomic) BOOL dragBarIsEnd;
+@property (nonatomic) NSInteger dragPartnerBarIdx; // >=0 when dragging shared divider
 @end
 
 @implementation RZInteractiveScreenView
@@ -2335,14 +2849,14 @@ static RZApp *gApp;
 - (NSRect)bezelRect {
     if (self.isPortrait) {
         CGFloat ar = self.aspectRatio > 0.1 ? self.aspectRatio : (10.0 / 16.0);
-        CGFloat h = 230;
-        CGFloat w = MAX(120, MIN(170, floor(h * ar)));
-        return NSMakeRect(floor(NSMidX(self.bounds) - w / 2.0), 14, w, h);
+        CGFloat h = 276;
+        CGFloat w = MAX(152, MIN(228, floor(h * ar)));
+        return NSMakeRect(floor(NSMidX(self.bounds) - w / 2.0), 6, w, h);
     } else {
         CGFloat ar = self.aspectRatio > 0.1 ? self.aspectRatio : (16.0 / 10.0);
-        CGFloat w = 240;
-        CGFloat h = MAX(110, MIN(160, floor(w / ar)));
-        return NSMakeRect(floor(NSMidX(self.bounds) - w / 2.0), 22, w, h);
+        CGFloat w = 434;
+        CGFloat h = MAX(196, MIN(272, floor(w / ar)));
+        return NSMakeRect(floor(NSMidX(self.bounds) - w / 2.0), floor(MAX(4.0, (self.bounds.size.height - 28 - h) * 0.32)), w, h);
     }
 }
 
@@ -2350,209 +2864,820 @@ static RZApp *gApp;
     return NSInsetRect(b, 7, 7);
 }
 
-- (NSDictionary<NSString *, NSValue *> *)hotspotCenters {
-    NSRect sr = [self screenRectForBezel:[self bezelRect]];
-    CGFloat padX = 14.0;
-    CGFloat padY = 14.0;
+- (NSRect)canvasRectForScreen:(NSRect)sr {
+    return NSInsetRect(sr, 25, 25);
+}
+
+- (NSDictionary<NSString *, NSValue *> *)cornerRectsInScreen:(NSRect)sr {
+    CGFloat pad = 3.5, cw = 27.0, ch = 21.0;
     return @{
-        @"tl":     [NSValue valueWithPoint:NSMakePoint(NSMinX(sr) + padX, NSMinY(sr) + padY)],
-        @"top":    [NSValue valueWithPoint:NSMakePoint(NSMidX(sr),        NSMinY(sr) + padY)],
-        @"tr":     [NSValue valueWithPoint:NSMakePoint(NSMaxX(sr) - padX, NSMinY(sr) + padY)],
-        @"left":   [NSValue valueWithPoint:NSMakePoint(NSMinX(sr) + padX, NSMidY(sr))],
-        @"right":  [NSValue valueWithPoint:NSMakePoint(NSMaxX(sr) - padX, NSMidY(sr))],
-        @"bl":     [NSValue valueWithPoint:NSMakePoint(NSMinX(sr) + padX, NSMaxY(sr) - padY)],
-        @"bottom": [NSValue valueWithPoint:NSMakePoint(NSMidX(sr),        NSMaxY(sr) - padY)],
-        @"br":     [NSValue valueWithPoint:NSMakePoint(NSMaxX(sr) - padX, NSMaxY(sr) - padY)]
+        @"tl": [NSValue valueWithRect:NSMakeRect(NSMinX(sr) + pad, NSMinY(sr) + pad, cw, ch)],
+        @"tr": [NSValue valueWithRect:NSMakeRect(NSMaxX(sr) - pad - cw, NSMinY(sr) + pad, cw, ch)],
+        @"bl": [NSValue valueWithRect:NSMakeRect(NSMinX(sr) + pad, NSMaxY(sr) - pad - ch, cw, ch)],
+        @"br": [NSValue valueWithRect:NSMakeRect(NSMaxX(sr) - pad - cw, NSMaxY(sr) - pad - ch, cw, ch)]
     };
+}
+
+- (NSArray<NSMutableDictionary *> *)barsForEdge:(NSString *)edge {
+    if (self.dragMode == RZScreenDragEdgeHandle && [self.dragEdge isEqualToString:edge] && self.liveEdgeBars) {
+        return self.liveEdgeBars;
+    }
+    return RZEffectiveEdgeBarsForEdge(edge, self.isPortrait, self.snapping, self.templateZones);
+}
+
+- (NSString *)selectionIDForBar:(NSDictionary *)bar edge:(NSString *)edge count:(NSUInteger)cnt {
+    BOOL isSyn = [bar[@"synthetic"] boolValue];
+    double s = [bar[@"start"] doubleValue], e = [bar[@"end"] doubleValue];
+    if (cnt == 1 && isSyn && s < 0.001 && e > 0.999) {
+        return edge;
+    }
+    return [@"pt:" stringByAppendingString:(bar[@"id"] ?: @"")];
+}
+
+- (NSRect)rectForBar:(NSDictionary *)bar edge:(NSString *)edge inScreen:(NSRect)sr {
+    CGFloat pad = 3.5, barT = 15.0;
+    CGFloat cornerX = 33.5, cornerY = 27.5;
+    double s = [bar[@"start"] doubleValue];
+    double e = [bar[@"end"] doubleValue];
+    if ([edge isEqualToString:@"top"] || [edge isEqualToString:@"bottom"]) {
+        CGFloat trackX = NSMinX(sr) + cornerX;
+        CGFloat trackW = MAX(10.0, sr.size.width - 2.0 * cornerX);
+        CGFloat y = [edge isEqualToString:@"top"] ? (NSMinY(sr) + pad) : (NSMaxY(sr) - pad - barT);
+        return NSMakeRect(trackX + s * trackW, y, MAX(4.0, (e - s) * trackW), barT);
+    } else {
+        CGFloat trackY = NSMinY(sr) + cornerY;
+        CGFloat trackH = MAX(10.0, sr.size.height - 2.0 * cornerY);
+        CGFloat x = [edge isEqualToString:@"left"] ? (NSMinX(sr) + pad) : (NSMaxX(sr) - pad - barT);
+        return NSMakeRect(x, trackY + s * trackH, barT, MAX(4.0, (e - s) * trackH));
+    }
+}
+
+- (NSDictionary *)barAndEdgeMatchingSelection:(NSString *)sel {
+    if (!sel.length) return nil;
+    for (NSString *edge in @[@"top", @"bottom", @"left", @"right"]) {
+        NSArray *bars = [self barsForEdge:edge];
+        for (NSDictionary *b in bars) {
+            NSString *bSel = [self selectionIDForBar:b edge:edge count:bars.count];
+            if ([bSel isEqualToString:sel] || ([sel isEqualToString:edge] && bars.count == 1)) {
+                return @{@"edge": edge, @"bar": b, @"bars": bars};
+            }
+        }
+    }
+    return nil;
+}
+
+- (NSDictionary *)previewZoneForSelection:(NSString *)sel {
+    if (!sel.length) return nil;
+    if ([sel hasPrefix:@"pt:"]) {
+        NSDictionary *match = [self barAndEdgeMatchingSelection:sel];
+        if (match) {
+            NSDictionary *b = match[@"bar"];
+            return RZZoneForCustomOrAction(b[@"action"] ?: @"custom", b[@"rect"]);
+        }
+        return nil;
+    }
+    return RZZoneForArea(sel, self.isPortrait, self.snapping, self.templateZones, 0.5);
+}
+
+- (NSArray<NSValue *> *)boxHandlePointsForFootprint:(NSRect)fp {
+    return @[
+        [NSValue valueWithPoint:NSMakePoint(NSMinX(fp), NSMinY(fp))], // 0 TL
+        [NSValue valueWithPoint:NSMakePoint(NSMidX(fp), NSMinY(fp))], // 1 T
+        [NSValue valueWithPoint:NSMakePoint(NSMaxX(fp), NSMinY(fp))], // 2 TR
+        [NSValue valueWithPoint:NSMakePoint(NSMaxX(fp), NSMidY(fp))], // 3 R
+        [NSValue valueWithPoint:NSMakePoint(NSMaxX(fp), NSMaxY(fp))], // 4 BR
+        [NSValue valueWithPoint:NSMakePoint(NSMidX(fp), NSMaxY(fp))], // 5 B
+        [NSValue valueWithPoint:NSMakePoint(NSMinX(fp), NSMaxY(fp))], // 6 BL
+        [NSValue valueWithPoint:NSMakePoint(NSMinX(fp), NSMidY(fp))]  // 7 L
+    ];
+}
+
+- (NSInteger)boxHandleAtPoint:(NSPoint)p forFootprint:(NSRect)fp {
+    NSArray<NSValue *> *pts = [self boxHandlePointsForFootprint:fp];
+    for (NSInteger i = 0; i < (NSInteger)pts.count; i++) {
+        NSPoint hp = [pts[i] pointValue];
+        if (hypot(p.x - hp.x, p.y - hp.y) <= 7.5) return i;
+    }
+    return -1;
+}
+
+- (BOOL)findEdgeHandleAtPoint:(NSPoint)p
+                       outEdge:(NSString **)outEdge
+                     outBarIdx:(NSInteger *)outIdx
+                      outIsEnd:(BOOL *)outIsEnd
+                 outPartnerIdx:(NSInteger *)outPartner {
+    NSRect sr = [self screenRectForBezel:[self bezelRect]];
+    for (NSString *edge in @[@"bottom", @"top", @"left", @"right"]) {
+        NSArray *bars = [self barsForEdge:edge];
+        BOOL horiz = ([edge isEqualToString:@"top"] || [edge isEqualToString:@"bottom"]);
+        // Prefer shared dividers first so adjacent bands resize together smoothly
+        for (NSUInteger i = 0; i + 1 < bars.count; i++) {
+            double e1 = [bars[i][@"end"] doubleValue];
+            double s2 = [bars[i + 1][@"start"] doubleValue];
+            if (fabs(e1 - s2) <= 0.025) {
+                NSRect br = [self rectForBar:bars[i] edge:edge inScreen:sr];
+                NSPoint divPt = horiz ? NSMakePoint(NSMaxX(br), NSMidY(br)) : NSMakePoint(NSMidX(br), NSMaxY(br));
+                CGFloat distAlong = horiz ? fabs(p.x - divPt.x) : fabs(p.y - divPt.y);
+                CGFloat distPerp = horiz ? fabs(p.y - divPt.y) : fabs(p.x - divPt.x);
+                if (distAlong <= 6.0 && distPerp <= 11.0) {
+                    if (outEdge) *outEdge = edge;
+                    if (outIdx) *outIdx = (NSInteger)i;
+                    if (outIsEnd) *outIsEnd = YES;
+                    if (outPartner) *outPartner = (NSInteger)(i + 1);
+                    return YES;
+                }
+            }
+        }
+        for (NSUInteger i = 0; i < bars.count; i++) {
+            NSRect br = [self rectForBar:bars[i] edge:edge inScreen:sr];
+            for (int side = 0; side < 2; side++) {
+                NSPoint ep = horiz
+                    ? NSMakePoint(side ? NSMaxX(br) : NSMinX(br), NSMidY(br))
+                    : NSMakePoint(NSMidX(br), side ? NSMaxY(br) : NSMinY(br));
+                CGFloat distAlong = horiz ? fabs(p.x - ep.x) : fabs(p.y - ep.y);
+                CGFloat distPerp = horiz ? fabs(p.y - ep.y) : fabs(p.x - ep.x);
+                if (distAlong <= 6.0 && distPerp <= 11.0) {
+                    if (outEdge) *outEdge = edge;
+                    if (outIdx) *outIdx = (NSInteger)i;
+                    if (outIsEnd) *outIsEnd = (side == 1);
+                    if (outPartner) *outPartner = -1;
+                    return YES;
+                }
+            }
+        }
+    }
+    return NO;
+}
+
+- (NSString *)areaAtPoint:(NSPoint)p {
+    NSRect sr = [self screenRectForBezel:[self bezelRect]];
+    NSDictionary<NSString *, NSValue *> *corners = [self cornerRectsInScreen:sr];
+    for (NSString *cid in corners) {
+        NSRect cr = NSInsetRect([corners[cid] rectValue], -2, -2);
+        if (NSPointInRect(p, cr)) return cid;
+    }
+    for (NSString *edge in @[@"top", @"bottom", @"left", @"right"]) {
+        NSArray *bars = [self barsForEdge:edge];
+        for (NSDictionary *b in bars) {
+            NSRect br = NSInsetRect([self rectForBar:b edge:edge inScreen:sr], -2, -2);
+            if (NSPointInRect(p, br)) {
+                return [self selectionIDForBar:b edge:edge count:bars.count];
+            }
+        }
+    }
+    return nil;
 }
 
 - (void)resetCursorRects {
     [super resetCursorRects];
-    [self addCursorRect:self.bounds cursor:NSCursor.pointingHandCursor];
+    [self addCursorRect:self.bounds cursor:NSCursor.arrowCursor];
+}
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    if (self.trackingArea) [self removeTrackingArea:self.trackingArea];
+    self.trackingArea = [[NSTrackingArea alloc] initWithRect:self.bounds
+                                                     options:NSTrackingMouseMoved | NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways
+                                                       owner:self
+                                                    userInfo:nil];
+    [self addTrackingArea:self.trackingArea];
+}
+
+- (void)mouseMoved:(NSEvent *)event {
+    if (self.dragMode != RZScreenDragNone) return;
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    NSRect sr = [self screenRectForBezel:[self bezelRect]];
+    NSRect cr = [self canvasRectForScreen:sr];
+
+    NSString *hEdge = nil;
+    if ([self findEdgeHandleAtPoint:p outEdge:&hEdge outBarIdx:NULL outIsEnd:NULL outPartnerIdx:NULL]) {
+        BOOL horiz = ([hEdge isEqualToString:@"top"] || [hEdge isEqualToString:@"bottom"]);
+        [(horiz ? NSCursor.resizeLeftRightCursor : NSCursor.resizeUpDownCursor) set];
+        return;
+    }
+
+    NSString *area = [self areaAtPoint:p];
+    if (![area isEqualToString:self.hoveredArea]) {
+        self.hoveredArea = area;
+        [self setNeedsDisplay:YES];
+        if (self.onAreaHovered) self.onAreaHovered(area);
+    }
+    if (area) {
+        [NSCursor.pointingHandCursor set];
+        return;
+    }
+
+    if (NSPointInRect(p, cr)) {
+        NSDictionary *selZ = [self previewZoneForSelection:self.selectedArea];
+        if (selZ) {
+            NSRect fp = NSMakeRect(cr.origin.x + [selZ[@"x"] doubleValue] * cr.size.width,
+                                   cr.origin.y + [selZ[@"y"] doubleValue] * cr.size.height,
+                                   [selZ[@"w"] doubleValue] * cr.size.width,
+                                   [selZ[@"h"] doubleValue] * cr.size.height);
+            NSInteger hIdx = [self boxHandleAtPoint:p forFootprint:fp];
+            if (hIdx >= 0) {
+                [(hIdx == 1 || hIdx == 5 ? NSCursor.resizeUpDownCursor
+                  : (hIdx == 3 || hIdx == 7 ? NSCursor.resizeLeftRightCursor : NSCursor.crosshairCursor)) set];
+                return;
+            }
+            if (NSPointInRect(p, NSInsetRect(fp, 4, 4)) &&
+                ([selZ[@"w"] doubleValue] < 0.99 || [selZ[@"h"] doubleValue] < 0.99)) {
+                [NSCursor.openHandCursor set];
+                return;
+            }
+        }
+        [NSCursor.crosshairCursor set];
+        return;
+    }
+    [NSCursor.arrowCursor set];
+}
+
+- (void)mouseExited:(NSEvent *)event {
+    if (self.hoveredArea) {
+        self.hoveredArea = nil;
+        [self setNeedsDisplay:YES];
+        if (self.onAreaHovered) self.onAreaHovered(nil);
+    }
+    [NSCursor.arrowCursor set];
+}
+
+- (NSColor *)paletteColorForIndex:(NSUInteger)idx {
+    static NSArray<NSColor *> *colors;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        colors = @[
+            [NSColor systemBlueColor],
+            [NSColor systemIndigoColor],
+            [NSColor systemTealColor],
+            [NSColor systemOrangeColor],
+            [NSColor systemPurpleColor],
+            [NSColor systemGreenColor]
+        ];
+    });
+    return colors[idx % colors.count];
 }
 
 - (void)drawRect:(NSRect)dirtyRect {
     NSRect bRect = [self bezelRect];
     NSRect sRect = [self screenRectForBezel:bRect];
+    NSRect cRect = [self canvasRectForScreen:sRect];
 
     // Stand neck & base
-    NSRect neckRect, baseRect;
-    if (self.isPortrait) {
-        neckRect = NSMakeRect(floor(NSMidX(self.bounds) - 12), NSMaxY(bRect), 24, 24);
-        baseRect = NSMakeRect(floor(NSMidX(self.bounds) - 45), NSMaxY(neckRect) - 2, 90, 8);
-    } else {
-        neckRect = NSMakeRect(floor(NSMidX(self.bounds) - 12), NSMaxY(bRect), 24, 28);
-        baseRect = NSMakeRect(floor(NSMidX(self.bounds) - 45), NSMaxY(neckRect) - 2, 90, 8);
-    }
-
-    NSBezierPath *neckPath = [NSBezierPath bezierPathWithRoundedRect:neckRect xRadius:2 yRadius:2];
+    NSRect neckRect = NSMakeRect(floor(NSMidX(self.bounds) - 13), NSMaxY(bRect), 26, 20);
+    NSRect baseRect = NSMakeRect(floor(NSMidX(self.bounds) - 48), NSMaxY(neckRect) - 2, 96, 8);
     [[NSColor colorWithCalibratedWhite:0.42 alpha:1.0] setFill];
-    [neckPath fill];
-
-    NSBezierPath *basePath = [NSBezierPath bezierPathWithRoundedRect:baseRect xRadius:4 yRadius:4];
+    [[NSBezierPath bezierPathWithRoundedRect:neckRect xRadius:2 yRadius:2] fill];
     [[NSColor colorWithCalibratedWhite:0.35 alpha:1.0] setFill];
-    [basePath fill];
+    [[NSBezierPath bezierPathWithRoundedRect:baseRect xRadius:4 yRadius:4] fill];
 
     // Bezel
-    NSBezierPath *bezelPath = [NSBezierPath bezierPathWithRoundedRect:bRect xRadius:8 yRadius:8];
-    [[NSColor colorWithCalibratedWhite:0.18 alpha:1.0] setFill];
+    NSBezierPath *bezelPath = [NSBezierPath bezierPathWithRoundedRect:bRect xRadius:9 yRadius:9];
+    [[NSColor colorWithCalibratedWhite:0.17 alpha:1.0] setFill];
     [bezelPath fill];
     [[NSColor colorWithCalibratedWhite:0.32 alpha:1.0] setStroke];
     bezelPath.lineWidth = 1.5;
     [bezelPath stroke];
 
     // Inner screen
-    NSBezierPath *screenPath = [NSBezierPath bezierPathWithRoundedRect:sRect xRadius:4 yRadius:4];
-    [[NSColor colorWithCalibratedWhite:0.07 alpha:1.0] setFill];
+    NSBezierPath *screenPath = [NSBezierPath bezierPathWithRoundedRect:sRect xRadius:5 yRadius:5];
+    [[NSColor colorWithCalibratedWhite:0.06 alpha:1.0] setFill];
     [screenPath fill];
     [[NSColor colorWithCalibratedWhite:0.22 alpha:1.0] setStroke];
     screenPath.lineWidth = 1.0;
     [screenPath stroke];
 
-    // Menu bar strip at top of screen
-    NSRect mbRect = NSMakeRect(sRect.origin.x + 1, sRect.origin.y + 1, sRect.size.width - 2, 5);
-    [[NSColor colorWithCalibratedWhite:0.25 alpha:0.8] setFill];
-    NSRectFill(mbRect);
+    // Subtle inner window-drawing canvas outline & faint 2x2 grid guides
+    [[NSColor colorWithCalibratedWhite:0.15 alpha:0.9] setStroke];
+    NSBezierPath *canvasOutline = [NSBezierPath bezierPathWithRoundedRect:cRect xRadius:3 yRadius:3];
+    canvasOutline.lineWidth = 1.0;
+    [canvasOutline stroke];
 
-    // Footprint preview of selected area
-    if (self.selectedArea.length) {
-        NSDictionary *z = RZZoneForArea(self.selectedArea, self.isPortrait, self.snapping, self.templateZones, 0.5);
-        if (z) {
-            double zx = [z[@"x"] doubleValue];
-            double zy = [z[@"y"] doubleValue];
-            double zw = [z[@"w"] doubleValue];
-            double zh = [z[@"h"] doubleValue];
-            NSRect fp = NSMakeRect(sRect.origin.x + zx * sRect.size.width,
-                                   sRect.origin.y + zy * sRect.size.height,
-                                   zw * sRect.size.width,
-                                   zh * sRect.size.height);
-            fp = NSInsetRect(fp, 1.0, 1.0);
-            if (fp.size.width > 2 && fp.size.height > 2) {
-                NSBezierPath *fpPath = [NSBezierPath bezierPathWithRoundedRect:fp xRadius:3 yRadius:3];
-                [[NSColor.controlAccentColor colorWithAlphaComponent:0.42] setFill];
-                [fpPath fill];
+    // Target window footprint preview inside canvasRect
+    NSDictionary *previewZone = nil;
+    BOOL editingBox = (self.dragMode == RZScreenDragBoxHandle ||
+                       self.dragMode == RZScreenDragBoxMove ||
+                       self.dragMode == RZScreenDragBoxDraw);
+    BOOL isHoverPreview = NO;
+    if (editingBox) {
+        previewZone = RZZone(self.liveDragRect.origin.x, self.liveDragRect.origin.y,
+                             self.liveDragRect.size.width, self.liveDragRect.size.height);
+    } else if (self.hoveredArea.length) {
+        previewZone = [self previewZoneForSelection:self.hoveredArea];
+        isHoverPreview = YES;
+    } else {
+        previewZone = [self previewZoneForSelection:self.selectedArea];
+    }
+
+    if (previewZone) {
+        double zx = [previewZone[@"x"] doubleValue];
+        double zy = [previewZone[@"y"] doubleValue];
+        double zw = [previewZone[@"w"] doubleValue];
+        double zh = [previewZone[@"h"] doubleValue];
+        NSRect fp = NSMakeRect(cRect.origin.x + zx * cRect.size.width,
+                               cRect.origin.y + zy * cRect.size.height,
+                               zw * cRect.size.width,
+                               zh * cRect.size.height);
+        NSBezierPath *fpPath = [NSBezierPath bezierPathWithRoundedRect:fp xRadius:3 yRadius:3];
+        [[NSColor.controlAccentColor colorWithAlphaComponent:(editingBox ? 0.52 : 0.36)] setFill];
+        [fpPath fill];
+        [NSColor.controlAccentColor setStroke];
+        fpPath.lineWidth = editingBox ? 2.0 : 1.5;
+        [fpPath stroke];
+
+        if (fp.size.width > 42 && fp.size.height > 20) {
+            NSString *pct = [NSString stringWithFormat:@"%.0f%% × %.0f%%", zw * 100.0, zh * 100.0];
+            NSDictionary *pAttrs = @{
+                NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightSemibold],
+                NSForegroundColorAttributeName: [NSColor.whiteColor colorWithAlphaComponent:0.95]
+            };
+            NSSize ps = [pct sizeWithAttributes:pAttrs];
+            [pct drawAtPoint:NSMakePoint(NSMidX(fp) - ps.width / 2.0, NSMidY(fp) - ps.height / 2.0)
+              withAttributes:pAttrs];
+        }
+
+        // Draw 8 resize knobs around the selected box
+        if (!isHoverPreview) {
+            for (NSValue *v in [self boxHandlePointsForFootprint:fp]) {
+                NSPoint hp = [v pointValue];
+                NSBezierPath *knob = [NSBezierPath bezierPathWithOvalInRect:NSMakeRect(hp.x - 4.0, hp.y - 4.0, 8, 8)];
+                [NSColor.whiteColor setFill];
+                [knob fill];
                 [NSColor.controlAccentColor setStroke];
-                fpPath.lineWidth = 1.5;
-                [fpPath stroke];
+                knob.lineWidth = 1.0;
+                [knob stroke];
             }
         }
     }
 
-    // Hotspot badges
-    NSDictionary<NSString *, NSValue *> *centers = [self hotspotCenters];
-    NSDictionary *symbols = @{
-        @"tl": @"↖", @"top": @"↑", @"tr": @"↗",
-        @"left": @"←",             @"right": @"→",
-        @"bl": @"↙", @"bottom": @"↓", @"br": @"↘"
-    };
+    // Draw Colored Edge Trigger Bars along Top, Bottom, Left, Right
+    NSArray<NSString *> *edges = @[@"top", @"bottom", @"left", @"right"];
+    NSDictionary *edgeColorOffsets = @{@"top": @0, @"left": @1, @"right": @2, @"bottom": @3};
+    for (NSString *edge in edges) {
+        NSArray *bars = [self barsForEdge:edge];
+        BOOL horiz = ([edge isEqualToString:@"top"] || [edge isEqualToString:@"bottom"]);
+        NSUInteger baseOff = [edgeColorOffsets[edge] unsignedIntegerValue];
+        for (NSUInteger i = 0; i < bars.count; i++) {
+            NSDictionary *b = bars[i];
+            NSString *selID = [self selectionIDForBar:b edge:edge count:bars.count];
+            BOOL isSel = [self.selectedArea isEqualToString:selID];
+            BOOL isHov = [self.hoveredArea isEqualToString:selID];
+            BOOL isDis = RZIsDisabledAction(b[@"action"]);
+            NSRect br = [self rectForBar:b edge:edge inScreen:sRect];
+            br = horiz ? NSInsetRect(br, 1.0, 0.0) : NSInsetRect(br, 0.0, 1.0);
 
-    for (NSString *aid in @[@"tl", @"top", @"tr", @"left", @"right", @"bl", @"bottom", @"br"]) {
-        NSPoint cp = [centers[aid] pointValue];
-        BOOL isSel = [self.selectedArea isEqualToString:aid];
-        NSRect hr = NSMakeRect(cp.x - 10, cp.y - 10, 20, 20);
-        NSBezierPath *hp = [NSBezierPath bezierPathWithOvalInRect:hr];
+            NSColor *baseCol = [self paletteColorForIndex:(bars.count > 1 ? i : baseOff)];
+            NSBezierPath *bp = [NSBezierPath bezierPathWithRoundedRect:br xRadius:4 yRadius:4];
+            if (isDis) {
+                [[NSColor colorWithCalibratedWhite:0.16 alpha:0.9] setFill];
+                [bp fill];
+                [isSel ? NSColor.whiteColor : [NSColor colorWithCalibratedWhite:0.42 alpha:0.8] setStroke];
+                bp.lineWidth = isSel ? 1.8 : 1.0;
+                [bp stroke];
+            } else {
+                [[baseCol colorWithAlphaComponent:(isSel ? 0.92 : (isHov ? 0.78 : 0.58))] setFill];
+                [bp fill];
+                [isSel ? NSColor.whiteColor : [baseCol colorWithAlphaComponent:0.95] setStroke];
+                bp.lineWidth = isSel ? 2.0 : 1.0;
+                [bp stroke];
+            }
 
-        if (isSel) {
-            [NSColor.controlAccentColor setFill];
-            [hp fill];
-            [NSColor.whiteColor setStroke];
-            hp.lineWidth = 1.5;
-            [hp stroke];
-        } else {
-            [[NSColor colorWithCalibratedWhite:0.20 alpha:0.92] setFill];
-            [hp fill];
-            [[NSColor colorWithCalibratedWhite:0.55 alpha:0.75] setStroke];
-            hp.lineWidth = 1.0;
-            [hp stroke];
+            // Short label inside the bar
+            NSString *lbl = horiz
+                ? RZShortSnapLabel(b[@"action"], b[@"rect"])
+                : (isDis ? @"—" : (bars.count > 1 ? [NSString stringWithFormat:@"%lu", (unsigned long)(i + 1)]
+                                                 : ([edge isEqualToString:@"left"] ? @"←" : @"→")));
+            if ((horiz && br.size.width >= 20) || (!horiz && br.size.height >= 16)) {
+                NSDictionary *tAttrs = @{
+                    NSFontAttributeName: [NSFont systemFontOfSize:(horiz ? 9.5 : 10.0) weight:NSFontWeightBold],
+                    NSForegroundColorAttributeName: isDis
+                        ? [NSColor colorWithCalibratedWhite:0.65 alpha:1.0]
+                        : [NSColor.whiteColor colorWithAlphaComponent:0.96]
+                };
+                NSSize ts = [lbl sizeWithAttributes:tAttrs];
+                if (ts.width <= br.size.width - 2 || !horiz) {
+                    [lbl drawAtPoint:NSMakePoint(floor(NSMidX(br) - ts.width / 2.0),
+                                                 floor(NSMidY(br) - ts.height / 2.0 - 0.5))
+                      withAttributes:tAttrs];
+                }
+            }
+
+            // Draw subtle grip ticks at start/end so users see handles are draggable
+            if (horiz) {
+                [[NSColor.whiteColor colorWithAlphaComponent:0.65] setFill];
+                if (i == 0) NSRectFill(NSMakeRect(NSMinX(br) + 1.5, NSMinY(br) + 3.5, 1.5, br.size.height - 7.0));
+                NSRectFill(NSMakeRect(NSMaxX(br) - 3.0, NSMinY(br) + 3.5, 1.5, br.size.height - 7.0));
+            } else {
+                [[NSColor.whiteColor colorWithAlphaComponent:0.65] setFill];
+                if (i == 0) NSRectFill(NSMakeRect(NSMinX(br) + 3.5, NSMinY(br) + 1.5, br.size.width - 7.0, 1.5));
+                NSRectFill(NSMakeRect(NSMinX(br) + 3.5, NSMaxY(br) - 3.0, br.size.width - 7.0, 1.5));
+            }
         }
+    }
 
-        NSString *sym = symbols[aid];
-        NSColor *textColor = isSel ? NSColor.whiteColor : [NSColor colorWithCalibratedWhite:0.90 alpha:1.0];
+    // Draw 4 Corner Pills (↖ ↗ ↙ ↘)
+    NSDictionary<NSString *, NSValue *> *corners = [self cornerRectsInScreen:sRect];
+    NSDictionary *cSyms = @{@"tl": @"↖", @"tr": @"↗", @"bl": @"↙", @"br": @"↘"};
+    for (NSString *cid in @[@"tl", @"tr", @"bl", @"br"]) {
+        NSRect cr = [corners[cid] rectValue];
+        BOOL isSel = [self.selectedArea isEqualToString:cid];
+        BOOL isHov = [self.hoveredArea isEqualToString:cid];
+        NSDictionary *z = RZZoneForArea(cid, self.isPortrait, self.snapping, self.templateZones, 0.5);
+        BOOL isDis = (z == nil);
+        NSBezierPath *cp = [NSBezierPath bezierPathWithRoundedRect:cr xRadius:5 yRadius:5];
+        if (isDis) {
+            [[NSColor colorWithCalibratedWhite:0.15 alpha:0.9] setFill];
+            [cp fill];
+            [isSel ? NSColor.whiteColor : [NSColor colorWithCalibratedWhite:0.38 alpha:0.7] setStroke];
+        } else {
+            NSColor *col = [NSColor colorWithCalibratedRed:0.32 green:0.42 blue:0.62 alpha:1.0];
+            [(isSel ? NSColor.controlAccentColor : (isHov ? [NSColor.controlAccentColor colorWithAlphaComponent:0.75] : col)) setFill];
+            [cp fill];
+            [isSel ? NSColor.whiteColor : [NSColor colorWithCalibratedWhite:0.7 alpha:0.6] setStroke];
+        }
+        cp.lineWidth = isSel ? 2.0 : 1.0;
+        [cp stroke];
+
+        NSString *sym = isDis ? @"—" : cSyms[cid];
         NSDictionary *attrs = @{
-            NSFontAttributeName: [NSFont systemFontOfSize:11 weight:NSFontWeightBold],
-            NSForegroundColorAttributeName: textColor
+            NSFontAttributeName: [NSFont systemFontOfSize:10.5 weight:NSFontWeightBold],
+            NSForegroundColorAttributeName: isDis ? [NSColor colorWithCalibratedWhite:0.55 alpha:1.0] : NSColor.whiteColor
         };
         NSSize ts = [sym sizeWithAttributes:attrs];
-        [sym drawAtPoint:NSMakePoint(cp.x - ts.width / 2.0, cp.y - ts.height / 2.0 - 0.5) withAttributes:attrs];
+        [sym drawAtPoint:NSMakePoint(floor(NSMidX(cr) - ts.width / 2.0), floor(NSMidY(cr) - ts.height / 2.0 - 0.5))
+          withAttributes:attrs];
+    }
+
+    // Live percentage indicator while dragging an edge divider
+    if (self.dragMode == RZScreenDragEdgeHandle && self.liveEdgeBars && self.dragBarIdx >= 0 &&
+        self.dragBarIdx < (NSInteger)self.liveEdgeBars.count) {
+        NSDictionary *b = self.liveEdgeBars[self.dragBarIdx];
+        NSString *txt = [NSString stringWithFormat:@"Band #%ld: %.0f%% – %.0f%%",
+                         (long)(self.dragBarIdx + 1),
+                         [b[@"start"] doubleValue] * 100.0,
+                         [b[@"end"] doubleValue] * 100.0];
+        NSDictionary *attrs = @{
+            NSFontAttributeName: [NSFont monospacedDigitSystemFontOfSize:10 weight:NSFontWeightSemibold],
+            NSForegroundColorAttributeName: NSColor.whiteColor
+        };
+        NSSize ts = [txt sizeWithAttributes:attrs];
+        NSRect pill = NSMakeRect(NSMidX(cRect) - ts.width / 2.0 - 8, NSMinY(cRect) + 6, ts.width + 16, ts.height + 6);
+        [[NSColor.blackColor colorWithAlphaComponent:0.75] setFill];
+        [[NSBezierPath bezierPathWithRoundedRect:pill xRadius:4 yRadius:4] fill];
+        [txt drawAtPoint:NSMakePoint(pill.origin.x + 8, pill.origin.y + 3) withAttributes:attrs];
     }
 }
 
 - (void)mouseDown:(NSEvent *)event {
     NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
-    NSDictionary<NSString *, NSValue *> *centers = [self hotspotCenters];
-    NSString *clickedArea = nil;
-
-    for (NSString *aid in centers) {
-        NSPoint cp = [centers[aid] pointValue];
-        if (hypot(p.x - cp.x, p.y - cp.y) <= 13.0) {
-            clickedArea = aid;
-            break;
-        }
-    }
-
+    self.dragStartPoint = p;
+    self.dragMode = RZScreenDragNone;
     NSRect sr = [self screenRectForBezel:[self bezelRect]];
-    if (!clickedArea && NSPointInRect(p, sr)) {
-        double nx = (p.x - sr.origin.x) / sr.size.width;
-        double ny = (p.y - sr.origin.y) / sr.size.height;
-        BOOL isL = (nx < 0.35);
-        BOOL isR = (nx > 0.65);
-        BOOL isT = (ny < 0.35);
-        BOOL isB = (ny > 0.65);
+    NSRect cr = [self canvasRectForScreen:sr];
 
-        if (isT && isL)      clickedArea = @"tl";
-        else if (isT && isR) clickedArea = @"tr";
-        else if (isB && isL) clickedArea = @"bl";
-        else if (isB && isR) clickedArea = @"br";
-        else if (isT)        clickedArea = @"top";
-        else if (isB)        clickedArea = @"bottom";
-        else if (isL)        clickedArea = @"left";
-        else if (isR)        clickedArea = @"right";
-        else                 clickedArea = @"top";
+    // 1. Check edge bar handle / divider first
+    NSString *hEdge = nil;
+    NSInteger hIdx = -1, hPartner = -1;
+    BOOL hIsEnd = NO;
+    if ([self findEdgeHandleAtPoint:p outEdge:&hEdge outBarIdx:&hIdx outIsEnd:&hIsEnd outPartnerIdx:&hPartner]) {
+        self.dragMode = RZScreenDragEdgeHandle;
+        self.dragEdge = hEdge;
+        self.liveEdgeBars = [[NSMutableArray alloc] init];
+        for (NSDictionary *d in RZEffectiveEdgeBarsForEdge(hEdge, self.isPortrait, self.snapping, self.templateZones)) {
+            NSMutableDictionary *m = [d mutableCopy];
+            if ([m[@"rect"] isKindOfClass:NSDictionary.class]) m[@"rect"] = [m[@"rect"] mutableCopy];
+            [self.liveEdgeBars addObject:m];
+        }
+        self.dragBarIdx = hIdx;
+        self.dragBarIsEnd = hIsEnd;
+        self.dragPartnerBarIdx = hPartner;
+        if (hIdx >= 0 && hIdx < (NSInteger)self.liveEdgeBars.count) {
+            self.selectedArea = [@"pt:" stringByAppendingString:(self.liveEdgeBars[hIdx][@"id"] ?: @"")];
+            [self setNeedsDisplay:YES];
+        }
+        return;
     }
 
-    if (clickedArea) {
-        self.selectedArea = clickedArea;
+    // 2. Check clicking a corner pill or edge bar
+    NSString *hitArea = [self areaAtPoint:p];
+    if (hitArea) {
+        self.selectedArea = hitArea;
         [self setNeedsDisplay:YES];
-        if (self.onAreaSelected) {
-            self.onAreaSelected(clickedArea);
+        if (self.onAreaSelected) self.onAreaSelected(hitArea);
+        return;
+    }
+
+    // 3. Inside target window canvas: resize handle, move box, or draw new box
+    if (NSPointInRect(p, cr)) {
+        NSDictionary *selZ = [self previewZoneForSelection:self.selectedArea];
+        if (selZ) {
+            NSRect curNorm = NSMakeRect([selZ[@"x"] doubleValue], [selZ[@"y"] doubleValue],
+                                        [selZ[@"w"] doubleValue], [selZ[@"h"] doubleValue]);
+            NSRect fp = NSMakeRect(cr.origin.x + curNorm.origin.x * cr.size.width,
+                                   cr.origin.y + curNorm.origin.y * cr.size.height,
+                                   curNorm.size.width * cr.size.width,
+                                   curNorm.size.height * cr.size.height);
+            NSInteger bHandle = [self boxHandleAtPoint:p forFootprint:fp];
+            if (bHandle >= 0) {
+                self.dragMode = RZScreenDragBoxHandle;
+                self.dragBoxHandleIdx = bHandle;
+                self.dragInitialNormRect = curNorm;
+                self.liveDragRect = curNorm;
+                return;
+            }
+            if (!(event.modifierFlags & NSEventModifierFlagOption) &&
+                NSPointInRect(p, NSInsetRect(fp, 4, 4)) &&
+                (curNorm.size.width < 0.99 || curNorm.size.height < 0.99)) {
+                self.dragMode = RZScreenDragBoxMove;
+                self.dragInitialNormRect = curNorm;
+                self.liveDragRect = curNorm;
+                return;
+            }
         }
+        self.dragMode = RZScreenDragBoxDraw;
+        double x0 = MIN(MAX((p.x - cr.origin.x) / cr.size.width, 0.0), 1.0);
+        double y0 = MIN(MAX((p.y - cr.origin.y) / cr.size.height, 0.0), 1.0);
+        self.liveDragRect = NSMakeRect(x0, y0, 0.05, 0.05);
+    }
+}
+
+- (void)mouseDragged:(NSEvent *)event {
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    NSRect sr = [self screenRectForBezel:[self bezelRect]];
+    NSRect cr = [self canvasRectForScreen:sr];
+    double step = (event.modifierFlags & NSEventModifierFlagOption) ? 100.0 : 20.0;
+
+    if (self.dragMode == RZScreenDragEdgeHandle && self.liveEdgeBars && self.dragBarIdx >= 0 &&
+        self.dragBarIdx < (NSInteger)self.liveEdgeBars.count) {
+        BOOL horiz = ([self.dragEdge isEqualToString:@"top"] || [self.dragEdge isEqualToString:@"bottom"]);
+        CGFloat cornerX = 29.0, cornerY = 24.0;
+        CGFloat trackStart = horiz ? (NSMinX(sr) + cornerX) : (NSMinY(sr) + cornerY);
+        CGFloat trackLen = MAX(10.0, horiz ? (sr.size.width - 2.0 * cornerX) : (sr.size.height - 2.0 * cornerY));
+        double t = (((horiz ? p.x : p.y) - trackStart) / trackLen);
+        t = round(MIN(MAX(t, 0.0), 1.0) * step) / step;
+
+        NSMutableDictionary *bar = self.liveEdgeBars[self.dragBarIdx];
+        if (self.dragPartnerBarIdx >= 0 && self.dragPartnerBarIdx < (NSInteger)self.liveEdgeBars.count) {
+            NSMutableDictionary *partner = self.liveEdgeBars[self.dragPartnerBarIdx];
+            double minT = [bar[@"start"] doubleValue] + 0.05;
+            double maxT = [partner[@"end"] doubleValue] - 0.05;
+            if (maxT >= minT) {
+                t = MIN(MAX(t, minT), maxT);
+                bar[@"end"] = @(t);
+                partner[@"start"] = @(t);
+            }
+        } else if (self.dragBarIsEnd) {
+            double minT = [bar[@"start"] doubleValue] + 0.05;
+            double maxT = (self.dragBarIdx + 1 < (NSInteger)self.liveEdgeBars.count)
+                ? [self.liveEdgeBars[self.dragBarIdx + 1][@"start"] doubleValue] : 1.0;
+            t = MIN(MAX(t, minT), maxT);
+            bar[@"end"] = @(t);
+        } else {
+            double minT = (self.dragBarIdx > 0)
+                ? [self.liveEdgeBars[self.dragBarIdx - 1][@"end"] doubleValue] : 0.0;
+            double maxT = [bar[@"end"] doubleValue] - 0.05;
+            t = MIN(MAX(t, minT), maxT);
+            bar[@"start"] = @(t);
+        }
+        [self setNeedsDisplay:YES];
+        return;
+    }
+
+    if (self.dragMode == RZScreenDragBoxHandle) {
+        double nx = MIN(MAX((p.x - cr.origin.x) / cr.size.width, 0.0), 1.0);
+        double ny = MIN(MAX((p.y - cr.origin.y) / cr.size.height, 0.0), 1.0);
+        nx = round(nx * step) / step;
+        ny = round(ny * step) / step;
+        double l = NSMinX(self.dragInitialNormRect), r = NSMaxX(self.dragInitialNormRect);
+        double t = NSMinY(self.dragInitialNormRect), b = NSMaxY(self.dragInitialNormRect);
+        NSInteger h = self.dragBoxHandleIdx;
+        if (h == 0 || h == 6 || h == 7) l = MIN(nx, r - 0.05);
+        if (h == 2 || h == 3 || h == 4) r = MAX(nx, l + 0.05);
+        if (h == 0 || h == 1 || h == 2) t = MIN(ny, b - 0.05);
+        if (h == 4 || h == 5 || h == 6) b = MAX(ny, t + 0.05);
+        self.liveDragRect = NSMakeRect(l, t, MAX(0.05, r - l), MAX(0.05, b - t));
+        [self setNeedsDisplay:YES];
+        return;
+    }
+
+    if (self.dragMode == RZScreenDragBoxMove) {
+        double dx = (p.x - self.dragStartPoint.x) / cr.size.width;
+        double dy = (p.y - self.dragStartPoint.y) / cr.size.height;
+        double w = self.dragInitialNormRect.size.width;
+        double h = self.dragInitialNormRect.size.height;
+        double nx = round(MIN(MAX(self.dragInitialNormRect.origin.x + dx, 0.0), 1.0 - w) * step) / step;
+        double ny = round(MIN(MAX(self.dragInitialNormRect.origin.y + dy, 0.0), 1.0 - h) * step) / step;
+        self.liveDragRect = NSMakeRect(nx, ny, w, h);
+        [self setNeedsDisplay:YES];
+        return;
+    }
+
+    if (self.dragMode == RZScreenDragBoxDraw && hypot(p.x - self.dragStartPoint.x, p.y - self.dragStartPoint.y) > 4.0) {
+        double x0 = MIN(MAX((self.dragStartPoint.x - cr.origin.x) / cr.size.width, 0.0), 1.0);
+        double y0 = MIN(MAX((self.dragStartPoint.y - cr.origin.y) / cr.size.height, 0.0), 1.0);
+        double x1 = MIN(MAX((p.x - cr.origin.x) / cr.size.width, 0.0), 1.0);
+        double y1 = MIN(MAX((p.y - cr.origin.y) / cr.size.height, 0.0), 1.0);
+        double minX = round(MIN(x0, x1) * step) / step;
+        double maxX = round(MAX(x0, x1) * step) / step;
+        double minY = round(MIN(y0, y1) * step) / step;
+        double maxY = round(MAX(y0, y1) * step) / step;
+        double w = MAX(0.05, maxX - minX);
+        double h = MAX(0.05, maxY - minY);
+        if (minX + w > 1.0) minX = MAX(0.0, 1.0 - w);
+        if (minY + h > 1.0) minY = MAX(0.0, 1.0 - h);
+        self.liveDragRect = NSMakeRect(minX, minY, w, h);
+        [self setNeedsDisplay:YES];
+    }
+}
+
+- (void)mouseUp:(NSEvent *)event {
+    RZScreenDragMode mode = self.dragMode;
+    self.dragMode = RZScreenDragNone;
+
+    if (mode == RZScreenDragEdgeHandle) {
+        NSString *edge = self.dragEdge;
+        NSArray *bars = [self.liveEdgeBars copy];
+        NSString *selID = self.selectedArea;
+        self.liveEdgeBars = nil;
+        self.dragEdge = nil;
+        if (self.onEdgeBarsChanged && edge.length && bars.count > 0) {
+            self.onEdgeBarsChanged(edge, bars, selID);
+        }
+        [self setNeedsDisplay:YES];
+        return;
+    }
+
+    if (mode == RZScreenDragBoxHandle || mode == RZScreenDragBoxMove ||
+        (mode == RZScreenDragBoxDraw && hypot(
+            [self convertPoint:event.locationInWindow fromView:nil].x - self.dragStartPoint.x,
+            [self convertPoint:event.locationInWindow fromView:nil].y - self.dragStartPoint.y) > 4.0)) {
+        NSString *targetSel = self.selectedArea.length ? self.selectedArea : @"top";
+        if (self.onCustomRectDrawn) {
+            self.onCustomRectDrawn(targetSel, self.liveDragRect);
+        }
+        [self setNeedsDisplay:YES];
+    }
+}
+
+- (void)rightMouseDown:(NSEvent *)event {
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    NSString *clicked = [self areaAtPoint:p];
+    if (clicked) {
+        self.selectedArea = clicked;
+        [self setNeedsDisplay:YES];
+        if (self.onAreaSelected) self.onAreaSelected(clicked);
+        if (self.onAreaMenuRequested) self.onAreaMenuRequested(clicked, p);
     }
 }
 
 @end
 
-@interface RZSnappingUI ()
+#pragma mark - Monitors UI Controller
+
+static NSArray<NSArray<NSString *> *> *RZOptionsForArea(NSString *area, BOOL isPortrait) {
+    if ([area hasPrefix:@"pt:"]) {
+        return @[
+            @[@"Custom Rect (X, Y, W, H)…", @"custom"],
+            @[@"Left Third (1/3)", @"leftThird"],
+            @[@"Left Two-Thirds (2/3)", @"leftTwoThirds"],
+            @[@"Center Third (1/3)", @"centerThird"],
+            @[@"Right Two-Thirds (2/3)", @"rightTwoThirds"],
+            @[@"Right Third (1/3)", @"rightThird"],
+            @[@"Left Half", @"leftHalf"],
+            @[@"Right Half", @"rightHalf"],
+            @[@"Top Half", @"topHalf"],
+            @[@"Bottom Half", @"bottomHalf"],
+            @[@"Top Third (1/3)", @"topThird"],
+            @[@"Top Two-Thirds (2/3)", @"topTwoThirds"],
+            @[@"Bottom Third (1/3)", @"bottomThird"],
+            @[@"Bottom Two-Thirds (2/3)", @"bottomTwoThirds"],
+            @[@"Top-Left Quarter", @"tlQuarter"],
+            @[@"Top-Right Quarter", @"trQuarter"],
+            @[@"Bottom-Left Quarter", @"blQuarter"],
+            @[@"Bottom-Right Quarter", @"brQuarter"],
+            @[@"Maximize (Full Screen)", @"maximize"],
+            @[@"— (Do Nothing)", @"none"]
+        ];
+    }
+    if ([area isEqualToString:@"top"]) {
+        if (isPortrait) {
+            return @[
+                @[@"Top Half (Default)", @"topHalf"],
+                @[@"Maximize (Full Screen)", @"maximize"],
+                @[@"Top Third (1/3)", @"topThird"],
+                @[@"Top Two-Thirds (2/3)", @"topTwoThirds"],
+                @[@"Follow Grid Template", @"template"],
+                @[@"Custom Rect (X, Y, W, H)…", @"custom"],
+                @[@"— (Do Nothing)", @"none"]
+            ];
+        } else {
+            return @[
+                @[@"Maximize (Default)", @"maximize"],
+                @[@"Top Half", @"topHalf"],
+                @[@"Top Third (1/3)", @"topThird"],
+                @[@"Top Two-Thirds (2/3)", @"topTwoThirds"],
+                @[@"Follow Grid Template", @"template"],
+                @[@"Custom Rect (X, Y, W, H)…", @"custom"],
+                @[@"— (Do Nothing)", @"none"]
+            ];
+        }
+    } else if ([area isEqualToString:@"bottom"]) {
+        if (isPortrait) {
+            return @[
+                @[@"Bottom Half (Default)", @"bottomHalf"],
+                @[@"Horizontal Thirds", @"thirds"],
+                @[@"Bottom Third (1/3)", @"bottomThird"],
+                @[@"Bottom Two-Thirds (2/3)", @"bottomTwoThirds"],
+                @[@"Follow Grid Template", @"template"],
+                @[@"Custom Rect (X, Y, W, H)…", @"custom"],
+                @[@"— (Do Nothing)", @"none"]
+            ];
+        } else {
+            return @[
+                @[@"Horizontal Thirds (Default)", @"thirds"],
+                @[@"Bottom Half", @"bottomHalf"],
+                @[@"Bottom Third (1/3)", @"bottomThird"],
+                @[@"Bottom Two-Thirds (2/3)", @"bottomTwoThirds"],
+                @[@"Follow Grid Template", @"template"],
+                @[@"Custom Rect (X, Y, W, H)…", @"custom"],
+                @[@"— (Do Nothing)", @"none"]
+            ];
+        }
+    } else if ([area isEqualToString:@"left"]) {
+        return @[
+            @[@"Left Half (Default)", @"leftHalf"],
+            @[@"Follow Grid Template", @"template"],
+            @[@"Custom Rect (X, Y, W, H)…", @"custom"],
+            @[@"— (Do Nothing)", @"none"]
+        ];
+    } else if ([area isEqualToString:@"right"]) {
+        return @[
+            @[@"Right Half (Default)", @"rightHalf"],
+            @[@"Follow Grid Template", @"template"],
+            @[@"Custom Rect (X, Y, W, H)…", @"custom"],
+            @[@"— (Do Nothing)", @"none"]
+        ];
+    } else {
+        // Corners: tl, tr, bl, br
+        return @[
+            @[@"Quarters (1/2 × 1/2)", @"quarters"],
+            @[@"Top Half", @"topHalf"],
+            @[@"Bottom Half", @"bottomHalf"],
+            @[@"Left Half", @"leftHalf"],
+            @[@"Right Half", @"rightHalf"],
+            @[@"Maximize (Full Screen)", @"maximize"],
+            @[@"Follow Grid Template", @"template"],
+            @[@"Custom Rect (X, Y, W, H)…", @"custom"],
+            @[@"— (Do Nothing)", @"none"]
+        ];
+    }
+}
+
+@interface RZMonitorsUI ()
 @property (nonatomic, strong) NSView *view;
 @property (nonatomic, strong) NSPopUpButton *targetPopup;
-@property (nonatomic, strong) NSButton *customCheckbox;
-@property (nonatomic, strong) NSButton *revertButton;
 @property (nonatomic, strong) NSTextField *targetDescLabel;
+@property (nonatomic, strong) NSButton *revertButton;
 @property (nonatomic, strong) RZInteractiveScreenView *screenView;
 @property (nonatomic, strong) NSTextField *statusLabel;
-@property (nonatomic, strong) NSPopUpButton *cornerTLPopup;
-@property (nonatomic, strong) NSPopUpButton *cornerTRPopup;
-@property (nonatomic, strong) NSPopUpButton *cornerBLPopup;
-@property (nonatomic, strong) NSPopUpButton *cornerBRPopup;
-@property (nonatomic, strong) NSPopUpButton *edgeTopPopup;
-@property (nonatomic, strong) NSPopUpButton *edgeBottomPopup;
-@property (nonatomic, strong) NSPopUpButton *edgeLeftPopup;
-@property (nonatomic, strong) NSPopUpButton *edgeRightPopup;
-@property (nonatomic, strong) NSTextField *cornerWField;
-@property (nonatomic, strong) NSTextField *cornerHField;
+
+// Inspector
+@property (nonatomic, strong) NSTextField *inspectorHeader;
+@property (nonatomic, strong) NSPopUpButton *inspectorActionPopup;
+@property (nonatomic, strong) NSTextField *inspectorDesc;
+@property (nonatomic, strong) NSView *customRectContainer;
+@property (nonatomic, strong) NSTextField *rectXField;
+@property (nonatomic, strong) NSTextField *rectYField;
+@property (nonatomic, strong) NSTextField *rectWField;
+@property (nonatomic, strong) NSTextField *rectHField;
+
+// Edge snap bands
+@property (nonatomic, strong) NSView *edgeBandsContainer;
+@property (nonatomic, strong) NSView *edgeInitRow;
+@property (nonatomic, strong) NSButton *splitEdgeButton;
+@property (nonatomic, strong) NSButton *splitThirdsButton;
+@property (nonatomic, strong) NSView *edgePointRow;
+@property (nonatomic, strong) NSTextField *epStartField;
+@property (nonatomic, strong) NSTextField *epEndField;
+
+// Presets
+@property (nonatomic, strong) NSButton *presetHalvesButton;
+@property (nonatomic, strong) NSButton *presetStandardButton;
+@property (nonatomic, strong) NSButton *presetSideButton;
+
+// Zone Grid (Optional ⌘-Drag)
+@property (nonatomic, strong) NSPopUpButton *gridTemplatePopup;
+@property (nonatomic, strong) NSButton *editGridsButton;
+
 @property (nonatomic, copy) NSString *selectedDisplayID;
 @property (nonatomic) BOOL isPortrait;
-+ (instancetype)shared;
-- (NSView *)viewRefreshed;
-- (void)refresh;
-- (void)selectDisplayID:(NSString *)dID;
 @end
 
-@implementation RZSnappingUI
+@implementation RZMonitorsUI
 
 + (instancetype)shared {
-    static RZSnappingUI *s;
+    static RZMonitorsUI *s;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ s = [RZSnappingUI new]; });
+    dispatch_once(&once, ^{ s = [RZMonitorsUI new]; });
     return s;
 }
 
@@ -2562,128 +3687,46 @@ static RZApp *gApp;
     return self.view;
 }
 
-static void RZPopulatePopup(NSPopUpButton *btn, NSArray<NSArray<NSString *> *> *items, NSString *selectedVal) {
-    [btn removeAllItems];
-    NSInteger selIdx = 0;
-    for (NSUInteger i = 0; i < items.count; i++) {
-        [btn addItemWithTitle:items[i][0]];
-        btn.lastItem.representedObject = items[i][1];
-        if ([items[i][1] isEqualToString:selectedVal]) {
-            selIdx = (NSInteger)i;
-        }
-    }
-    [btn selectItemAtIndex:selIdx];
-}
-
-static NSArray<NSArray<NSString *> *> *RZCornerOptions(void) {
-    return @[
-        @[@"Quarters (1/2 × 1/2)", @"quarters"],
-        @[@"Top Half", @"topHalf"],
-        @[@"Bottom Half", @"bottomHalf"],
-        @[@"Left Half", @"leftHalf"],
-        @[@"Right Half", @"rightHalf"],
-        @[@"Maximize (Full Screen)", @"maximize"],
-        @[@"Top & Bottom Halves", @"halves"],
-        @[@"Follow Active Template", @"template"],
-        @[@"Custom Size…", @"custom"]
-    ];
-}
-
-static NSArray<NSArray<NSString *> *> *RZTopEdgeOptions(BOOL isPortrait) {
-    if (isPortrait) {
-        return @[
-            @[@"Top Half (Default)", @"topHalf"],
-            @[@"Maximize (Full Screen)", @"maximize"],
-            @[@"Top Third (1/3)", @"topThird"],
-            @[@"Top Two-Thirds (2/3)", @"topTwoThirds"],
-            @[@"Follow Active Template", @"template"]
-        ];
-    } else {
-        return @[
-            @[@"Maximize (Default)", @"maximize"],
-            @[@"Top Half", @"topHalf"],
-            @[@"Follow Active Template", @"template"]
-        ];
-    }
-}
-
-static NSArray<NSArray<NSString *> *> *RZBottomEdgeOptions(BOOL isPortrait) {
-    if (isPortrait) {
-        return @[
-            @[@"Bottom Half (Default)", @"bottomHalf"],
-            @[@"Horizontal Thirds (Default)", @"thirds"],
-            @[@"Bottom Third (1/3)", @"bottomThird"],
-            @[@"Bottom Two-Thirds (2/3)", @"bottomTwoThirds"],
-            @[@"Follow Active Template", @"template"]
-        ];
-    } else {
-        return @[
-            @[@"Horizontal Thirds (Default)", @"thirds"],
-            @[@"Bottom Half", @"bottomHalf"],
-            @[@"Follow Active Template", @"template"]
-        ];
-    }
-}
-
-static NSArray<NSArray<NSString *> *> *RZLeftEdgeOptions(void) {
-    return @[
-        @[@"Left Half (Default)", @"leftHalf"],
-        @[@"Follow Active Template", @"template"]
-    ];
-}
-
-static NSArray<NSArray<NSString *> *> *RZRightEdgeOptions(void) {
-    return @[
-        @[@"Right Half (Default)", @"rightHalf"],
-        @[@"Follow Active Template", @"template"]
-    ];
-}
-
 - (void)build {
-    const CGFloat width = 840;
-    NSView *c = [[RZFlippedView alloc] initWithFrame:NSMakeRect(0, 0, width, 520)];
+    const CGFloat width = 920;
+    NSView *c = [[RZFlippedView alloc] initWithFrame:NSMakeRect(0, 0, width, 560)];
     c.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
-    CGFloat padX = 24;
-    CGFloat y = 16;
+    CGFloat padX = 22;
+    CGFloat y = 14;
 
-    NSTextField *title = [NSTextField labelWithString:@"Window Snapping (Edge & Corner Dragging)"];
-    title.font = [NSFont boldSystemFontOfSize:13];
+    // Header title & description
+    NSTextField *title = [NSTextField labelWithString:@"Monitors & Window Snapping"];
+    title.font = [NSFont boldSystemFontOfSize:14];
     title.frame = NSMakeRect(padX, y, width - 2 * padX, 20);
     [c addSubview:title];
     y += 22;
 
     NSTextField *desc = [NSTextField wrappingLabelWithString:
-        @"Configure snap actions when dragging windows to screen edges or corners without holding the trigger key. "
-        @"Assign default behaviors by orientation, or customize snapping individually for each connected monitor."];
+        @"Colored bars show active snap regions along each screen edge. Click any bar or corner to inspect or customize; drag bar handles along edges to resize trigger zones."];
     desc.font = [NSFont systemFontOfSize:11];
     desc.textColor = NSColor.secondaryLabelColor;
     desc.frame = NSMakeRect(padX, y, width - 2 * padX, 28);
     [c addSubview:desc];
     y += 32;
 
-    // Target display row
-    NSTextField *targetLbl = [NSTextField labelWithString:@"Configure for:"];
+    // Target monitor selector row
+    NSTextField *targetLbl = [NSTextField labelWithString:@"Monitor:"];
     targetLbl.font = [NSFont boldSystemFontOfSize:12];
-    targetLbl.frame = NSMakeRect(padX, y + 2, 95, 20);
+    targetLbl.frame = NSMakeRect(padX, y + 2, 60, 20);
     [c addSubview:targetLbl];
 
-    self.targetPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(padX + 96, y, 290, 26) pullsDown:NO];
+    self.targetPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(padX + 62, y, 368, 26) pullsDown:NO];
     self.targetPopup.target = self;
     self.targetPopup.action = @selector(targetPopupChanged:);
     [c addSubview:self.targetPopup];
 
-    self.customCheckbox = [NSButton checkboxWithTitle:@"Use custom snapping for this display" target:self action:@selector(customCheckboxToggled:)];
-    self.customCheckbox.frame = NSMakeRect(padX + 396, y + 2, 250, 22);
-    self.customCheckbox.hidden = YES;
-    [c addSubview:self.customCheckbox];
-
-    self.revertButton = [NSButton buttonWithTitle:@"Reset to Default" target:self action:@selector(revertToDefaultClicked:)];
+    self.revertButton = [NSButton buttonWithTitle:@"Revert to Default" target:self action:@selector(revertClicked:)];
     self.revertButton.bezelStyle = NSBezelStyleRounded;
-    self.revertButton.frame = NSMakeRect(padX + 652, y - 1, 130, 26);
+    self.revertButton.frame = NSMakeRect(padX + 438, y - 1, 144, 26);
     self.revertButton.hidden = YES;
     [c addSubview:self.revertButton];
-    y += 30;
+    y += 28;
 
     self.targetDescLabel = [NSTextField labelWithString:@""];
     self.targetDescLabel.font = [NSFont systemFontOfSize:11];
@@ -2694,195 +3737,268 @@ static NSArray<NSArray<NSString *> *> *RZRightEdgeOptions(void) {
 
     CGFloat contentTopY = y;
 
-    // LEFT COLUMN: Interactive Screen View
-    self.screenView = [[RZInteractiveScreenView alloc] initWithFrame:NSMakeRect(padX, contentTopY, 320, 310)];
+    // LEFT COLUMN: Enlarged Interactive Screen View
+    CGFloat screenW = 456;
+    CGFloat screenH = 316;
+    self.screenView = [[RZInteractiveScreenView alloc] initWithFrame:NSMakeRect(padX, contentTopY, screenW, screenH)];
     __weak typeof(self) ws = self;
     self.screenView.onAreaSelected = ^(NSString *area) {
         [ws selectArea:area];
     };
+    self.screenView.onAreaMenuRequested = ^(NSString *area, NSPoint location) {
+        [ws showMenuForArea:area atPoint:location];
+    };
+    self.screenView.onCustomRectDrawn = ^(NSString *area, NSRect normRect) {
+        [ws applyCustomRect:normRect forSelection:area];
+    };
+    self.screenView.onEdgeBarsChanged = ^(NSString *edge, NSArray<NSDictionary *> *bars, NSString *selectID) {
+        [ws commitEdgeBars:bars forEdge:edge selectingID:selectID];
+    };
     [c addSubview:self.screenView];
 
     self.statusLabel = [NSTextField labelWithString:@""];
-    self.statusLabel.font = [NSFont boldSystemFontOfSize:11];
-    self.statusLabel.textColor = NSColor.controlAccentColor;
-    self.statusLabel.frame = NSMakeRect(padX, contentTopY + 314, 320, 20);
+    self.statusLabel.font = [NSFont systemFontOfSize:11];
+    self.statusLabel.textColor = NSColor.secondaryLabelColor;
     self.statusLabel.alignment = NSTextAlignmentCenter;
+    self.statusLabel.frame = NSMakeRect(padX, contentTopY + screenH + 6, screenW, 20);
     [c addSubview:self.statusLabel];
 
-    // RIGHT COLUMN: Snapping Controls
-    CGFloat rcX = padX + 335; // 24 + 335 = 359
-    CGFloat rcW = width - rcX - padX; // 840 - 359 - 24 = 457 pt
+    NSTextField *dragTip = [NSTextField wrappingLabelWithString:
+        @"Drag edge bar ends to move trigger zones · Drag handles inside the box (or draw a box) to set custom window size."];
+    dragTip.font = [NSFont systemFontOfSize:10];
+    dragTip.textColor = NSColor.tertiaryLabelColor;
+    dragTip.alignment = NSTextAlignmentCenter;
+    dragTip.frame = NSMakeRect(padX, contentTopY + screenH + 26, screenW, 30);
+    [c addSubview:dragTip];
+
+    // RIGHT COLUMN: Inspector Card, Presets, Zone Grid
+    CGFloat rcX = padX + screenW + 24;
+    CGFloat rcW = width - rcX - padX;
     CGFloat curY = contentTopY;
 
-    NSTextField *cHeader = [NSTextField labelWithString:@"Corners (Individual Customization)"];
-    cHeader.font = [NSFont boldSystemFontOfSize:12];
-    cHeader.frame = NSMakeRect(rcX, curY, rcW, 18);
-    [c addSubview:cHeader];
+    // 1. Selected Area Inspector
+    self.inspectorHeader = [NSTextField labelWithString:@"Selected: Top-Left Corner (↖)"];
+    self.inspectorHeader.font = [NSFont boldSystemFontOfSize:13];
+    self.inspectorHeader.frame = NSMakeRect(rcX, curY, rcW, 20);
+    [c addSubview:self.inspectorHeader];
+    curY += 26;
+
+    NSTextField *actLbl = [NSTextField labelWithString:@"Snap Action:"];
+    actLbl.font = [NSFont systemFontOfSize:12];
+    actLbl.frame = NSMakeRect(rcX, curY + 2, 85, 20);
+    [c addSubview:actLbl];
+
+    self.inspectorActionPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(rcX + 88, curY, rcW - 88, 26) pullsDown:NO];
+    self.inspectorActionPopup.target = self;
+    self.inspectorActionPopup.action = @selector(inspectorActionChanged:);
+    [c addSubview:self.inspectorActionPopup];
+    curY += 28;
+
+    self.inspectorDesc = [NSTextField labelWithString:@""];
+    self.inspectorDesc.font = [NSFont systemFontOfSize:11];
+    self.inspectorDesc.textColor = NSColor.controlAccentColor;
+    self.inspectorDesc.frame = NSMakeRect(rcX, curY, rcW, 18);
+    [c addSubview:self.inspectorDesc];
     curY += 22;
 
-    CGFloat labelW = 145;
-    CGFloat popW = rcW - labelW;
-    CGFloat rowH = 26;
+    NSTextField *(^makePctField)(NSView *, CGFloat, CGFloat, SEL) = ^NSTextField *(NSView *parent, CGFloat fx, CGFloat fw, SEL act) {
+        NSTextField *f = [NSTextField textFieldWithString:@"0"];
+        f.frame = NSMakeRect(fx, 0, fw, 22);
+        f.alignment = NSTextAlignmentCenter;
+        f.target = self;
+        f.action = act;
+        ((NSTextFieldCell *)f.cell).sendsActionOnEndEditing = YES;
+        [parent addSubview:f];
+        return f;
+    };
 
-    // 4 Corner Popups
-    NSArray *cDefs = @[
-        @[@"Top-Left (↖):", @"tl"],
-        @[@"Top-Right (↗):", @"tr"],
-        @[@"Bottom-Left (↙):", @"bl"],
-        @[@"Bottom-Right (↘):", @"br"]
-    ];
-    NSMutableArray<NSPopUpButton *> *cPopups = [NSMutableArray array];
-    for (NSArray *def in cDefs) {
-        NSTextField *lbl = [NSTextField labelWithString:def[0]];
-        lbl.font = [NSFont systemFontOfSize:12];
-        lbl.frame = NSMakeRect(rcX, curY + 2, labelW, 18);
-        [c addSubview:lbl];
+    // Custom Rect container (X%, Y%, W%, H%)
+    self.customRectContainer = [[RZFlippedView alloc] initWithFrame:NSMakeRect(rcX, curY, rcW, 26)];
+    [c addSubview:self.customRectContainer];
 
-        NSPopUpButton *pop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(rcX + labelW, curY, popW, 24) pullsDown:NO];
-        pop.identifier = def[1];
-        pop.target = self;
-        pop.action = @selector(popupChanged:);
-        [c addSubview:pop];
-        [cPopups addObject:pop];
-        curY += rowH;
+    CGFloat csX = 0;
+    NSArray *axisLabels = @[@"X:", @"Y:", @"W:", @"H:"];
+    NSMutableArray<NSTextField *> *rectFields = [NSMutableArray array];
+    for (NSUInteger i = 0; i < axisLabels.count; i++) {
+        NSTextField *lbl = [NSTextField labelWithString:axisLabels[i]];
+        lbl.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
+        lbl.frame = NSMakeRect(csX, 3, 18, 18);
+        [self.customRectContainer addSubview:lbl];
+        csX += 18;
+
+        NSTextField *tf = makePctField(self.customRectContainer, csX, 42, @selector(customRectFieldsChanged));
+        [rectFields addObject:tf];
+        csX += 44;
+
+        NSTextField *pct = [NSTextField labelWithString:@"%"];
+        pct.font = [NSFont systemFontOfSize:11];
+        pct.textColor = NSColor.secondaryLabelColor;
+        pct.frame = NSMakeRect(csX, 3, 16, 18);
+        [self.customRectContainer addSubview:pct];
+        csX += 20;
     }
-    self.cornerTLPopup = cPopups[0];
-    self.cornerTRPopup = cPopups[1];
-    self.cornerBLPopup = cPopups[2];
-    self.cornerBRPopup = cPopups[3];
+    self.rectXField = rectFields[0];
+    self.rectYField = rectFields[1];
+    self.rectWField = rectFields[2];
+    self.rectHField = rectFields[3];
+    self.customRectContainer.hidden = YES;
+    curY += 30;
 
-    curY += 6;
+    // Edge Snap Bands container (split edge / edit selected band range)
+    self.edgeBandsContainer = [[RZFlippedView alloc] initWithFrame:NSMakeRect(rcX, curY, rcW, 28)];
+    [c addSubview:self.edgeBandsContainer];
+
+    self.edgeInitRow = [[RZFlippedView alloc] initWithFrame:self.edgeBandsContainer.bounds];
+    self.splitEdgeButton = [NSButton buttonWithTitle:@"+ Split Edge into Snap Points" target:self action:@selector(splitEdgeClicked:)];
+    self.splitEdgeButton.bezelStyle = NSBezelStyleRounded;
+    self.splitEdgeButton.frame = NSMakeRect(0, 1, 186, 24);
+    [self.edgeInitRow addSubview:self.splitEdgeButton];
+
+    self.splitThirdsButton = [NSButton buttonWithTitle:@"Customize 1/3 & 2/3 Bands…" target:self action:@selector(splitThirdsClicked:)];
+    self.splitThirdsButton.bezelStyle = NSBezelStyleRounded;
+    self.splitThirdsButton.frame = NSMakeRect(192, 1, 204, 24);
+    [self.edgeInitRow addSubview:self.splitThirdsButton];
+    [self.edgeBandsContainer addSubview:self.edgeInitRow];
+
+    self.edgePointRow = [[RZFlippedView alloc] initWithFrame:self.edgeBandsContainer.bounds];
+    NSTextField *epLbl = [NSTextField labelWithString:@"Edge Band:"];
+    epLbl.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
+    epLbl.frame = NSMakeRect(0, 4, 64, 18);
+    [self.edgePointRow addSubview:epLbl];
+
+    self.epStartField = makePctField(self.edgePointRow, 66, 35, @selector(edgeBandRangeChanged));
+    NSTextField *dash = [NSTextField labelWithString:@"–"];
+    dash.frame = NSMakeRect(103, 4, 10, 18);
+    [self.edgePointRow addSubview:dash];
+    self.epEndField = makePctField(self.edgePointRow, 115, 35, @selector(edgeBandRangeChanged));
+    NSTextField *epPct = [NSTextField labelWithString:@"%"];
+    epPct.font = [NSFont systemFontOfSize:11];
+    epPct.textColor = NSColor.secondaryLabelColor;
+    epPct.frame = NSMakeRect(152, 4, 14, 18);
+    [self.edgePointRow addSubview:epPct];
+
+    NSButton *splitBtn = [NSButton buttonWithTitle:@"+ Split" target:self action:@selector(splitSelectedEdgePointClicked:)];
+    splitBtn.bezelStyle = NSBezelStyleRounded;
+    splitBtn.frame = NSMakeRect(170, 1, 62, 24);
+    [self.edgePointRow addSubview:splitBtn];
+
+    NSButton *delBtn = [NSButton buttonWithTitle:@"Delete" target:self action:@selector(deleteEdgePointClicked:)];
+    delBtn.bezelStyle = NSBezelStyleRounded;
+    delBtn.frame = NSMakeRect(236, 1, 66, 24);
+    [self.edgePointRow addSubview:delBtn];
+
+    NSButton *rstBtn = [NSButton buttonWithTitle:@"Reset Edge" target:self action:@selector(resetEdgePointsClicked:)];
+    rstBtn.bezelStyle = NSBezelStyleRounded;
+    rstBtn.frame = NSMakeRect(306, 1, 90, 24);
+    [self.edgePointRow addSubview:rstBtn];
+    [self.edgeBandsContainer addSubview:self.edgePointRow];
+
+    self.edgeBandsContainer.hidden = YES;
+    curY += 34;
+
+    // Separator
     NSBox *sep1 = [[NSBox alloc] initWithFrame:NSMakeRect(rcX, curY, rcW, 1)];
     sep1.boxType = NSBoxSeparator;
     [c addSubview:sep1];
-    curY += 10;
+    curY += 14;
 
-    NSTextField *eHeader = [NSTextField labelWithString:@"Edges"];
-    eHeader.font = [NSFont boldSystemFontOfSize:12];
-    eHeader.frame = NSMakeRect(rcX, curY, rcW, 18);
-    [c addSubview:eHeader];
-    curY += 22;
+    // 2. Quick Presets
+    NSTextField *presetTitle = [NSTextField labelWithString:@"Quick Presets (1-Click Setup)"];
+    presetTitle.font = [NSFont boldSystemFontOfSize:12];
+    presetTitle.frame = NSMakeRect(rcX, curY, rcW, 18);
+    [c addSubview:presetTitle];
+    curY += 24;
 
-    // 4 Edge Popups
-    NSArray *eDefs = @[
-        @[@"Top Edge (↑):", @"top"],
-        @[@"Bottom Edge (↓):", @"bottom"],
-        @[@"Left Edge (←):", @"left"],
-        @[@"Right Edge (→):", @"right"]
-    ];
-    NSMutableArray<NSPopUpButton *> *ePopups = [NSMutableArray array];
-    for (NSArray *def in eDefs) {
-        NSTextField *lbl = [NSTextField labelWithString:def[0]];
-        lbl.font = [NSFont systemFontOfSize:12];
-        lbl.frame = NSMakeRect(rcX, curY + 2, labelW, 18);
-        [c addSubview:lbl];
+    self.presetHalvesButton = [NSButton buttonWithTitle:@"⬒  Top / Bottom Halves" target:self action:@selector(presetHalvesClicked:)];
+    self.presetHalvesButton.bezelStyle = NSBezelStyleRounded;
+    self.presetHalvesButton.frame = NSMakeRect(rcX, curY, 192, 26);
+    self.presetHalvesButton.toolTip = @"Split monitor into Top Half and Bottom Half (ideal for vertical displays).";
+    [c addSubview:self.presetHalvesButton];
 
-        NSPopUpButton *pop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(rcX + labelW, curY, popW, 24) pullsDown:NO];
-        pop.identifier = def[1];
-        pop.target = self;
-        pop.action = @selector(popupChanged:);
-        [c addSubview:pop];
-        [ePopups addObject:pop];
-        curY += rowH;
-    }
-    self.edgeTopPopup = ePopups[0];
-    self.edgeBottomPopup = ePopups[1];
-    self.edgeLeftPopup = ePopups[2];
-    self.edgeRightPopup = ePopups[3];
+    self.presetStandardButton = [NSButton buttonWithTitle:@"⊞  Quarters & Halves" target:self action:@selector(presetStandardClicked:)];
+    self.presetStandardButton.bezelStyle = NSBezelStyleRounded;
+    self.presetStandardButton.frame = NSMakeRect(rcX + 200, curY, 196, 26);
+    self.presetStandardButton.toolTip = @"Classic snapping: Corners to quarters, sides to halves, top to maximize.";
+    [c addSubview:self.presetStandardButton];
+    curY += 32;
 
-    curY += 6;
+    self.presetSideButton = [NSButton buttonWithTitle:@"◫  Left / Right Halves" target:self action:@selector(presetSideClicked:)];
+    self.presetSideButton.bezelStyle = NSBezelStyleRounded;
+    self.presetSideButton.frame = NSMakeRect(rcX, curY, 192, 26);
+    self.presetSideButton.toolTip = @"Side-by-side splitting across edges and corners.";
+    [c addSubview:self.presetSideButton];
+    curY += 40;
+
+    // Separator
     NSBox *sep2 = [[NSBox alloc] initWithFrame:NSMakeRect(rcX, curY, rcW, 1)];
     sep2.boxType = NSBoxSeparator;
     [c addSubview:sep2];
-    curY += 10;
+    curY += 14;
 
-    NSTextField *custLabel = [NSTextField labelWithString:@"Custom Corner Size (Width & Height %):"];
-    custLabel.font = [NSFont boldSystemFontOfSize:11];
-    custLabel.frame = NSMakeRect(rcX, curY, rcW, 18);
-    [c addSubview:custLabel];
-    curY += 22;
+    // 3. Zone Grid (Optional ⌘-Drag)
+    NSTextField *gridHeader = [NSTextField labelWithString:@"Zone Grid (Optional ⌘-Drag)"];
+    gridHeader.font = [NSFont boldSystemFontOfSize:12];
+    gridHeader.frame = NSMakeRect(rcX, curY, rcW, 18);
+    [c addSubview:gridHeader];
+    curY += 24;
 
-    CGFloat cx = rcX;
-    NSTextField *wLabel = [NSTextField labelWithString:@"Width:"];
-    wLabel.font = [NSFont systemFontOfSize:12];
-    wLabel.frame = NSMakeRect(cx, curY + 2, 45, 18);
-    [c addSubview:wLabel];
-    cx += 48;
+    NSTextField *tmplLbl = [NSTextField labelWithString:@"Grid:"];
+    tmplLbl.font = [NSFont systemFontOfSize:12];
+    tmplLbl.frame = NSMakeRect(rcX, curY + 2, 40, 20);
+    [c addSubview:tmplLbl];
 
-    self.cornerWField = [NSTextField textFieldWithString:@"50"];
-    self.cornerWField.frame = NSMakeRect(cx, curY, 45, 22);
-    self.cornerWField.alignment = NSTextAlignmentCenter;
-    self.cornerWField.target = self;
-    self.cornerWField.action = @selector(customCornerSizeChanged);
-    ((NSTextFieldCell *)self.cornerWField.cell).sendsActionOnEndEditing = YES;
-    [c addSubview:self.cornerWField];
-    cx += 48;
+    self.gridTemplatePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(rcX + 42, curY, rcW - 162, 26) pullsDown:NO];
+    self.gridTemplatePopup.target = self;
+    self.gridTemplatePopup.action = @selector(gridTemplateChanged:);
+    [c addSubview:self.gridTemplatePopup];
 
-    NSTextField *pct1 = [NSTextField labelWithString:@"%"];
-    pct1.font = [NSFont systemFontOfSize:12];
-    pct1.frame = NSMakeRect(cx, curY + 2, 20, 18);
-    [c addSubview:pct1];
-    cx += 28;
+    self.editGridsButton = [NSButton buttonWithTitle:@"Edit Grids…" target:self action:@selector(openGridEditor:)];
+    self.editGridsButton.bezelStyle = NSBezelStyleRounded;
+    self.editGridsButton.frame = NSMakeRect(rcX + rcW - 114, curY - 1, 114, 26);
+    [c addSubview:self.editGridsButton];
+    curY += 30;
 
-    NSTextField *hLabel = [NSTextField labelWithString:@"Height:"];
-    hLabel.font = [NSFont systemFontOfSize:12];
-    hLabel.frame = NSMakeRect(cx, curY + 2, 50, 18);
-    [c addSubview:hLabel];
-    cx += 54;
-
-    self.cornerHField = [NSTextField textFieldWithString:@"50"];
-    self.cornerHField.frame = NSMakeRect(cx, curY, 45, 22);
-    self.cornerHField.alignment = NSTextAlignmentCenter;
-    self.cornerHField.target = self;
-    self.cornerHField.action = @selector(customCornerSizeChanged);
-    ((NSTextFieldCell *)self.cornerHField.cell).sendsActionOnEndEditing = YES;
-    [c addSubview:self.cornerHField];
-    cx += 48;
-
-    NSTextField *pct2 = [NSTextField labelWithString:@"%"];
-    pct2.font = [NSFont systemFontOfSize:12];
-    pct2.frame = NSMakeRect(cx, curY + 2, 20, 18);
-    [c addSubview:pct2];
-    cx += 26;
-
-    NSTextField *rangeHint = [NSTextField labelWithString:@"(10% – 90%)"];
-    rangeHint.font = [NSFont systemFontOfSize:11];
-    rangeHint.textColor = NSColor.secondaryLabelColor;
-    rangeHint.frame = NSMakeRect(cx, curY + 2, 90, 18);
-    [c addSubview:rangeHint];
+    NSTextField *gridDesc = [NSTextField wrappingLabelWithString:
+        @"Hold ⌘ while dragging a window to reveal this multi-cell grid instead of edge snapping."];
+    gridDesc.font = [NSFont systemFontOfSize:10];
+    gridDesc.textColor = NSColor.secondaryLabelColor;
+    gridDesc.frame = NSMakeRect(rcX, curY, rcW, 28);
+    [c addSubview:gridDesc];
 
     self.view = c;
 }
 
 - (void)reloadTargetPopup {
     [self.targetPopup removeAllItems];
-    [self.targetPopup addItemWithTitle:@"🖥  Landscape Displays (Default)"];
-    self.targetPopup.lastItem.representedObject = @"landscape";
-    [self.targetPopup addItemWithTitle:@"📱  Portrait Displays (Default)"];
-    self.targetPopup.lastItem.representedObject = @"portrait";
 
     NSArray<NSScreen *> *screens = NSScreen.screens;
     if (screens.count > 0) {
-        [self.targetPopup.menu addItem:NSMenuItem.separatorItem];
         for (NSUInteger i = 0; i < screens.count; i++) {
             NSScreen *s = screens[i];
             NSString *dID = RZDisplayIDForScreen(s);
             BOOL isPort = RZFrameIsPortrait(s.frame);
             BOOL hasCustom = ([RZStore.shared customSnappingForDisplayID:dID] != nil);
             NSString *dName = RZDisplayNameForScreen(s, i);
-            NSString *title = [NSString stringWithFormat:@"%@  %@%@ (%@)",
+            NSString *title = [NSString stringWithFormat:@"%@  %@%@ (%@ · %.0f×%.0f)",
                                isPort ? @"📱" : @"🖥",
                                dName,
                                (s == screens.firstObject) ? @" · Main" : @"",
-                               hasCustom ? @"Custom" : (isPort ? @"Portrait Default" : @"Landscape Default")];
+                               hasCustom ? @"Custom" : (isPort ? @"Portrait Default" : @"Landscape Default"),
+                               s.frame.size.width, s.frame.size.height];
             [self.targetPopup addItemWithTitle:title];
             self.targetPopup.lastItem.representedObject = dID;
         }
+        [self.targetPopup.menu addItem:NSMenuItem.separatorItem];
     }
+
+    [self.targetPopup addItemWithTitle:@"🖥  Landscape Displays (Default)"];
+    self.targetPopup.lastItem.representedObject = @"landscape";
+    [self.targetPopup addItemWithTitle:@"📱  Portrait Displays (Default)"];
+    self.targetPopup.lastItem.representedObject = @"portrait";
 
     NSInteger selIdx = 0;
     if (self.selectedDisplayID.length) {
-        for (NSInteger i = 3; i < self.targetPopup.numberOfItems; i++) {
+        for (NSInteger i = 0; i < self.targetPopup.numberOfItems; i++) {
             NSMenuItem *item = [self.targetPopup itemAtIndex:i];
             if ([item.representedObject isKindOfClass:NSString.class] &&
                 [item.representedObject isEqualToString:self.selectedDisplayID]) {
@@ -2891,7 +4007,14 @@ static NSArray<NSArray<NSString *> *> *RZRightEdgeOptions(void) {
             }
         }
     } else {
-        selIdx = self.isPortrait ? 1 : 0;
+        for (NSInteger i = 0; i < self.targetPopup.numberOfItems; i++) {
+            NSMenuItem *item = [self.targetPopup itemAtIndex:i];
+            if ([item.representedObject isKindOfClass:NSString.class] &&
+                [item.representedObject isEqualToString:self.isPortrait ? @"portrait" : @"landscape"]) {
+                selIdx = i;
+                break;
+            }
+        }
     }
     [self.targetPopup selectItemAtIndex:selIdx];
 }
@@ -2918,40 +4041,19 @@ static NSArray<NSArray<NSString *> *> *RZRightEdgeOptions(void) {
     BOOL isCustom = isDisplay && [eff[@"isCustom"] boolValue];
 
     if (isDisplay) {
-        self.customCheckbox.hidden = NO;
-        self.customCheckbox.state = isCustom ? NSControlStateValueOn : NSControlStateValueOff;
         self.revertButton.hidden = !isCustom;
         if (isCustom) {
             self.targetDescLabel.stringValue = @"Custom window snapping active for this display. Settings only apply to this monitor.";
         } else {
             NSString *defName = isPort ? @"Portrait Default" : @"Landscape Default";
-            self.targetDescLabel.stringValue = [NSString stringWithFormat:@"Inheriting %@. Check 'Use custom snapping' (or change any setting below) to customize.", defName];
+            self.targetDescLabel.stringValue = [NSString stringWithFormat:@"Inheriting %@. Click any corner or preset below to customize for this monitor.", defName];
         }
     } else {
-        self.customCheckbox.hidden = YES;
         self.revertButton.hidden = YES;
         self.targetDescLabel.stringValue = isPort
-            ? @"Default window snapping for all portrait (vertical) displays without custom snapping."
-            : @"Default window snapping for all landscape displays without custom snapping.";
+            ? @"Default window snapping for all portrait (vertical) monitors without custom settings."
+            : @"Default window snapping for all landscape monitors without custom settings.";
     }
-
-    // Corner popups
-    RZPopulatePopup(self.cornerTLPopup, RZCornerOptions(), eff[@"tl"] ?: @"quarters");
-    RZPopulatePopup(self.cornerTRPopup, RZCornerOptions(), eff[@"tr"] ?: @"quarters");
-    RZPopulatePopup(self.cornerBLPopup, RZCornerOptions(), eff[@"bl"] ?: @"quarters");
-    RZPopulatePopup(self.cornerBRPopup, RZCornerOptions(), eff[@"br"] ?: @"quarters");
-
-    // Edge popups
-    RZPopulatePopup(self.edgeTopPopup, RZTopEdgeOptions(isPort), eff[@"top"] ?: (isPort ? @"topHalf" : @"maximize"));
-    RZPopulatePopup(self.edgeBottomPopup, RZBottomEdgeOptions(isPort), eff[@"bottom"] ?: (isPort ? @"bottomHalf" : @"thirds"));
-    RZPopulatePopup(self.edgeLeftPopup, RZLeftEdgeOptions(), eff[@"left"] ?: @"leftHalf");
-    RZPopulatePopup(self.edgeRightPopup, RZRightEdgeOptions(), eff[@"right"] ?: @"rightHalf");
-
-    // Custom sizes
-    NSInteger cw = [(NSNumber *)(eff[@"cornerCustomWidth"] ?: @50) integerValue];
-    NSInteger ch = [(NSNumber *)(eff[@"cornerCustomHeight"] ?: @50) integerValue];
-    self.cornerWField.integerValue = cw;
-    self.cornerHField.integerValue = ch;
 
     // Screen preview
     self.screenView.isPortrait = isPort;
@@ -2962,7 +4064,7 @@ static NSArray<NSArray<NSString *> *> *RZRightEdgeOptions(void) {
     }
     self.screenView.snapping = eff;
     if (!self.screenView.selectedArea.length) {
-        self.screenView.selectedArea = @"tl";
+        self.screenView.selectedArea = @"top";
     }
 
     if (matchedScreen) {
@@ -2974,23 +4076,69 @@ static NSArray<NSArray<NSString *> *> *RZRightEdgeOptions(void) {
     }
     [self.screenView setNeedsDisplay:YES];
     [self updateStatusLabel];
+    [self updateInspector];
+
+    // Grid template popup
+    [self.gridTemplatePopup removeAllItems];
+    if (isDisplay) {
+        RZTemplate *defT = isPort
+            ? (RZStore.shared.activePortraitUUID ? [RZStore.shared findUUID:RZStore.shared.activePortraitUUID] : RZStore.shared.active)
+            : RZStore.shared.active;
+        NSString *defTitle = [NSString stringWithFormat:@"Default (%@)", defT ? defT.name : @"Halves"];
+        [self.gridTemplatePopup addItemWithTitle:defTitle];
+        [self.gridTemplatePopup.menu addItem:NSMenuItem.separatorItem];
+
+        NSString *customUUID = [RZStore.shared customTemplateUUIDForDisplayID:self.selectedDisplayID];
+        NSInteger mSel = 0;
+        for (NSUInteger ti = 0; ti < RZStore.shared.templates.count; ti++) {
+            RZTemplate *t = RZStore.shared.templates[ti];
+            [self.gridTemplatePopup addItemWithTitle:t.name];
+            if (customUUID && [t.uuid isEqualToString:customUUID]) {
+                mSel = (NSInteger)(ti + 2);
+            }
+        }
+        [self.gridTemplatePopup selectItemAtIndex:mSel];
+    } else if (isPort) {
+        NSString *activeName = RZStore.shared.active.name;
+        [self.gridTemplatePopup addItemWithTitle:[NSString stringWithFormat:@"(Same as Landscape: %@)", activeName]];
+        [self.gridTemplatePopup.menu addItem:NSMenuItem.separatorItem];
+        NSInteger pSel = 0;
+        for (NSUInteger ti = 0; ti < RZStore.shared.templates.count; ti++) {
+            RZTemplate *t = RZStore.shared.templates[ti];
+            [self.gridTemplatePopup addItemWithTitle:t.name];
+            if (RZStore.shared.activePortraitUUID && [t.uuid isEqualToString:RZStore.shared.activePortraitUUID]) {
+                pSel = (NSInteger)(ti + 2);
+            }
+        }
+        [self.gridTemplatePopup selectItemAtIndex:pSel];
+    } else {
+        NSInteger lSel = 0;
+        for (NSUInteger ti = 0; ti < RZStore.shared.templates.count; ti++) {
+            RZTemplate *t = RZStore.shared.templates[ti];
+            [self.gridTemplatePopup addItemWithTitle:t.name];
+            if ([t.uuid isEqualToString:RZStore.shared.activeUUID]) lSel = (NSInteger)ti;
+        }
+        [self.gridTemplatePopup selectItemAtIndex:lSel];
+    }
 }
 
 - (void)targetPopupChanged:(NSPopUpButton *)sender {
-    NSInteger idx = sender.indexOfSelectedItem;
-    if (idx == 0) {
-        self.selectedDisplayID = nil;
-        self.isPortrait = NO;
-    } else if (idx == 1) {
-        self.selectedDisplayID = nil;
-        self.isPortrait = YES;
-    } else if (idx >= 3) {
-        NSString *dID = sender.selectedItem.representedObject;
-        self.selectedDisplayID = dID;
-        for (NSScreen *s in NSScreen.screens) {
-            if ([RZDisplayIDForScreen(s) isEqualToString:dID]) {
-                self.isPortrait = RZFrameIsPortrait(s.frame);
-                break;
+    id rep = sender.selectedItem.representedObject;
+    if ([rep isKindOfClass:NSString.class]) {
+        NSString *s = (NSString *)rep;
+        if ([s isEqualToString:@"landscape"]) {
+            self.selectedDisplayID = nil;
+            self.isPortrait = NO;
+        } else if ([s isEqualToString:@"portrait"]) {
+            self.selectedDisplayID = nil;
+            self.isPortrait = YES;
+        } else {
+            self.selectedDisplayID = s;
+            for (NSScreen *scr in NSScreen.screens) {
+                if ([RZDisplayIDForScreen(scr) isEqualToString:s]) {
+                    self.isPortrait = RZFrameIsPortrait(scr.frame);
+                    break;
+                }
             }
         }
     }
@@ -3010,116 +4158,1372 @@ static NSArray<NSArray<NSString *> *> *RZRightEdgeOptions(void) {
     [self refresh];
 }
 
-- (void)customCheckboxToggled:(NSButton *)sender {
-    if (!self.selectedDisplayID.length) return;
-    if (sender.state == NSControlStateValueOn) {
-        NSMutableDictionary *cloned = [RZSnappingConfigForDisplay(nil, self.isPortrait, RZStore.shared.snapping) mutableCopy];
-        [cloned removeObjectForKey:@"displays"];
-        [cloned removeObjectForKey:@"isCustom"];
-        [RZStore.shared setCustomSnapping:cloned forDisplayID:self.selectedDisplayID];
-    } else {
-        [RZStore.shared removeCustomSnappingForDisplayID:self.selectedDisplayID];
-    }
-    [self reloadTargetPopup];
-    [self refresh];
-    [RZDisplaysUI.shared refresh];
-}
-
-- (void)revertToDefaultClicked:(NSButton *)sender {
+- (void)revertClicked:(NSButton *)sender {
     if (!self.selectedDisplayID.length) return;
     [RZStore.shared removeCustomSnappingForDisplayID:self.selectedDisplayID];
     [self reloadTargetPopup];
     [self refresh];
-    [RZDisplaysUI.shared refresh];
 }
 
 - (void)selectArea:(NSString *)area {
     self.screenView.selectedArea = area;
     [self.screenView setNeedsDisplay:YES];
     [self updateStatusLabel];
+    [self updateInspector];
+}
+
+- (NSString *)displayNameForStandardArea:(NSString *)area {
+    NSDictionary *names = @{
+        @"tl": @"Top-Left Corner (↖)",
+        @"top": @"Top Edge (↑)",
+        @"tr": @"Top-Right Corner (↗)",
+        @"left": @"Left Edge (←)",
+        @"right": @"Right Edge (→)",
+        @"bl": @"Bottom-Left Corner (↙)",
+        @"bottom": @"Bottom Edge (↓)",
+        @"br": @"Bottom-Right Corner (↘)"
+    };
+    return names[area] ?: area;
+}
+
+- (NSDictionary *)findEdgePoint:(NSString *)sel inEff:(NSDictionary *)eff outIndex:(NSUInteger *)outIdx {
+    if (![sel hasPrefix:@"pt:"]) return nil;
+    NSString *pid = [sel substringFromIndex:3];
+    for (NSString *edge in @[@"top", @"bottom", @"left", @"right"]) {
+        NSArray *bars = RZEffectiveEdgeBarsForEdge(edge, self.isPortrait, eff, self.screenView.templateZones);
+        for (NSUInteger i = 0; i < bars.count; i++) {
+            NSDictionary *pt = bars[i];
+            if ([pt[@"id"] isEqualToString:pid]) {
+                if (outIdx) *outIdx = i + 1;
+                return pt;
+            }
+        }
+    }
+    return nil;
+}
+
+- (void)mutateSnapping:(void (^)(NSMutableDictionary *target, BOOL isDisplay, NSString *pfx))block {
+    NSString *pfx = self.isPortrait ? @"portrait" : @"landscape";
+    if (self.selectedDisplayID.length) {
+        NSMutableDictionary *custom = [[RZStore.shared customSnappingForDisplayID:self.selectedDisplayID] mutableCopy];
+        if (!custom) {
+            custom = [RZSnappingConfigForDisplay(nil, self.isPortrait, RZStore.shared.snapping) mutableCopy];
+            [custom removeObjectForKey:@"displays"];
+            [custom removeObjectForKey:@"isCustom"];
+        }
+        block(custom, YES, pfx);
+        [RZStore.shared setCustomSnapping:custom forDisplayID:self.selectedDisplayID];
+    } else {
+        block(RZStore.shared.snapping, NO, pfx);
+        [RZStore.shared save];
+    }
+}
+
+- (NSMutableDictionary *)mutableCustomRectsInTarget:(NSMutableDictionary *)target isDisplay:(BOOL)isDisplay pfx:(NSString *)pfx {
+    NSString *key = isDisplay ? @"customRects" : [pfx stringByAppendingString:@"CustomRects"];
+    NSMutableDictionary *cr = [target[key] isKindOfClass:NSMutableDictionary.class]
+        ? target[key]
+        : ([target[key] isKindOfClass:NSDictionary.class] ? [target[key] mutableCopy] : [NSMutableDictionary dictionary]);
+    target[key] = cr;
+    return cr;
+}
+
+- (NSMutableArray<NSMutableDictionary *> *)mutableEdgePointsInTarget:(NSMutableDictionary *)target isDisplay:(BOOL)isDisplay pfx:(NSString *)pfx {
+    NSString *key = isDisplay ? @"edgePoints" : [pfx stringByAppendingString:@"EdgePoints"];
+    NSMutableArray *pts = RZSanitizeEdgePoints(target[key]);
+    target[key] = pts;
+    return pts;
+}
+
+- (NSMutableArray<NSMutableDictionary *> *)ensureMaterializedEdgePointsForPointID:(NSString *)pid
+                                                                        inTarget:(NSMutableDictionary *)target
+                                                                       isDisplay:(BOOL)isDisplay
+                                                                             pfx:(NSString *)pfx
+                                                                       effBefore:(NSDictionary *)effBefore {
+    NSMutableArray *pts = [self mutableEdgePointsInTarget:target isDisplay:isDisplay pfx:pfx];
+    for (NSDictionary *p in pts) {
+        if ([p[@"id"] isEqualToString:pid]) return pts;
+    }
+    // If the point was a synthetic bar (e.g. "bottom-2" from Horizontal Thirds or "<edge>-single"),
+    // materialize that edge's effective bars into explicit edgePoints so edits persist.
+    for (NSString *edge in @[@"top", @"bottom", @"left", @"right"]) {
+        NSArray *effBars = RZEffectiveEdgeBarsForEdge(edge, self.isPortrait, effBefore, self.screenView.templateZones);
+        BOOL matchesEdge = NO;
+        for (NSDictionary *b in effBars) {
+            if ([b[@"id"] isEqualToString:pid]) { matchesEdge = YES; break; }
+        }
+        if (matchesEdge) {
+            [pts filterUsingPredicate:[NSPredicate predicateWithFormat:@"edge != %@", edge]];
+            for (NSDictionary *b in effBars) {
+                NSMutableDictionary *copy = [b mutableCopy];
+                [copy removeObjectForKey:@"synthetic"];
+                if ([copy[@"rect"] isKindOfClass:NSDictionary.class]) {
+                    copy[@"rect"] = [copy[@"rect"] mutableCopy];
+                }
+                [pts addObject:copy];
+            }
+            break;
+        }
+    }
+    return pts;
+}
+
+- (void)commitEdgeBars:(NSArray<NSDictionary *> *)bars forEdge:(NSString *)edge selectingID:(NSString *)selectID {
+    if (!edge.length || !bars.count) return;
+    [self mutateSnapping:^(NSMutableDictionary *target, BOOL isDisplay, NSString *pfx) {
+        NSMutableArray *pts = [self mutableEdgePointsInTarget:target isDisplay:isDisplay pfx:pfx];
+        [pts filterUsingPredicate:[NSPredicate predicateWithFormat:@"edge != %@", edge]];
+        for (NSDictionary *b in bars) {
+            NSMutableDictionary *clean = [b mutableCopy];
+            [clean removeObjectForKey:@"synthetic"];
+            if ([clean[@"rect"] isKindOfClass:NSDictionary.class]) {
+                clean[@"rect"] = [clean[@"rect"] mutableCopy];
+            }
+            [pts addObject:clean];
+        }
+    }];
+    if (selectID.length) {
+        self.screenView.selectedArea = selectID;
+    }
+    [self refresh];
 }
 
 - (void)updateStatusLabel {
-    NSString *area = self.screenView.selectedArea ?: @"tl";
-    NSDictionary *areaNames = @{
-        @"tl": @"Top-Left (↖)",
-        @"top": @"Top Edge (↑)",
-        @"tr": @"Top-Right (↗)",
-        @"left": @"Left Edge (←)",
-        @"right": @"Right Edge (→)",
-        @"bl": @"Bottom-Left (↙)",
-        @"bottom": @"Bottom Edge (↓)",
-        @"br": @"Bottom-Right (↘)"
-    };
-    NSString *name = areaNames[area] ?: area;
+    NSString *area = self.screenView.selectedArea ?: @"top";
     NSDictionary *eff = RZSnappingConfigForDisplay(self.selectedDisplayID, self.isPortrait, RZStore.shared.snapping);
-    NSDictionary *z = RZZoneForArea(area, self.isPortrait, eff, self.screenView.templateZones, 0.5);
-    NSString *dim = z ? [NSString stringWithFormat:@"%.0f%% × %.0f%%", [z[@"w"] doubleValue] * 100.0, [z[@"h"] doubleValue] * 100.0] : @"";
-    self.statusLabel.stringValue = [NSString stringWithFormat:@"Selected: %@ · Footprint: %@", name, dim];
+    NSUInteger edgeNum = 0;
+    NSDictionary *pt = [self findEdgePoint:area inEff:eff outIndex:&edgeNum];
+    NSString *name = pt
+        ? [NSString stringWithFormat:@"%@ Band #%lu", [pt[@"edge"] capitalizedString], (unsigned long)edgeNum]
+        : [self displayNameForStandardArea:area];
+    NSDictionary *z = pt
+        ? RZZoneForCustomOrAction(pt[@"action"] ?: @"custom", pt[@"rect"])
+        : RZZoneForArea(area, self.isPortrait, eff, self.screenView.templateZones, 0.5);
+    NSString *dim = z ? [NSString stringWithFormat:@"%.0f%% × %.0f%%", [z[@"w"] doubleValue] * 100.0, [z[@"h"] doubleValue] * 100.0] : @"— (Disabled)";
+    self.statusLabel.stringValue = [NSString stringWithFormat:@"Active: %@ · Footprint: %@", name, dim];
 }
 
-- (void)popupChanged:(NSPopUpButton *)sender {
-    NSString *area = sender.identifier;
+- (void)updateInspector {
+    NSDictionary *eff = RZSnappingConfigForDisplay(self.selectedDisplayID, self.isPortrait, RZStore.shared.snapping);
+    NSString *area = self.screenView.selectedArea ?: @"top";
+    NSUInteger edgeNum = 0;
+    NSDictionary *pt = [self findEdgePoint:area inEff:eff outIndex:&edgeNum];
+    if ([area hasPrefix:@"pt:"] && !pt) {
+        area = @"top";
+        self.screenView.selectedArea = area;
+    }
+
+    if (pt) {
+        self.inspectorHeader.stringValue = [NSString stringWithFormat:@"Selected: %@ Edge Point #%lu",
+                                            [pt[@"edge"] capitalizedString], (unsigned long)edgeNum];
+    } else {
+        self.inspectorHeader.stringValue = [NSString stringWithFormat:@"Selected: %@", [self displayNameForStandardArea:area]];
+    }
+
+    NSString *currentVal = nil;
+    if (pt) {
+        currentVal = pt[@"action"] ?: @"custom";
+    } else {
+        currentVal = eff[area];
+        if (!currentVal.length) {
+            if ([area isEqualToString:@"top"]) currentVal = self.isPortrait ? @"topHalf" : @"maximize";
+            else if ([area isEqualToString:@"bottom"]) currentVal = self.isPortrait ? @"bottomHalf" : @"thirds";
+            else if ([area isEqualToString:@"left"] || [area isEqualToString:@"right"]) currentVal = [area stringByAppendingString:@"Half"];
+            else currentVal = @"quarters";
+        }
+    }
+
+    [self.inspectorActionPopup removeAllItems];
+    NSArray<NSArray<NSString *> *> *opts = RZOptionsForArea(area, self.isPortrait);
+    NSInteger selIdx = 0;
+    for (NSUInteger i = 0; i < opts.count; i++) {
+        [self.inspectorActionPopup addItemWithTitle:opts[i][0]];
+        self.inspectorActionPopup.lastItem.representedObject = opts[i][1];
+        if ([opts[i][1] isEqualToString:currentVal] ||
+            ([opts[i][1] isEqualToString:@"none"] && RZIsDisabledAction(currentVal))) {
+            selIdx = (NSInteger)i;
+        }
+    }
+    [self.inspectorActionPopup selectItemAtIndex:selIdx];
+
+    NSDictionary *z = pt
+        ? RZZoneForCustomOrAction(currentVal, pt[@"rect"])
+        : RZZoneForArea(area, self.isPortrait, eff, self.screenView.templateZones, 0.5);
+    if (z) {
+        self.inspectorDesc.stringValue = [NSString stringWithFormat:@"Tiles to %.0f%% × %.0f%% at (%.0f%%, %.0f%%).",
+                                          [z[@"w"] doubleValue] * 100.0, [z[@"h"] doubleValue] * 100.0,
+                                          [z[@"x"] doubleValue] * 100.0, [z[@"y"] doubleValue] * 100.0];
+    } else {
+        self.inspectorDesc.stringValue = @"Disabled: window will not snap when dragged here.";
+    }
+
+    BOOL showRect = (!RZIsDisabledAction(currentVal) && ([currentVal isEqualToString:@"custom"] || pt != nil));
+    self.customRectContainer.hidden = !showRect;
+    if (showRect && z) {
+        self.rectXField.integerValue = (NSInteger)llround([z[@"x"] doubleValue] * 100.0);
+        self.rectYField.integerValue = (NSInteger)llround([z[@"y"] doubleValue] * 100.0);
+        self.rectWField.integerValue = (NSInteger)llround([z[@"w"] doubleValue] * 100.0);
+        self.rectHField.integerValue = (NSInteger)llround([z[@"h"] doubleValue] * 100.0);
+    }
+
+    BOOL isEdge = ([area isEqualToString:@"top"] || [area isEqualToString:@"bottom"] ||
+                   [area isEqualToString:@"left"] || [area isEqualToString:@"right"]);
+    self.edgeBandsContainer.hidden = !(pt != nil || isEdge);
+    if (pt) {
+        self.edgeInitRow.hidden = YES;
+        self.edgePointRow.hidden = NO;
+        self.epStartField.integerValue = (NSInteger)llround([pt[@"start"] doubleValue] * 100.0);
+        self.epEndField.integerValue = (NSInteger)llround([pt[@"end"] doubleValue] * 100.0);
+    } else if (isEdge) {
+        self.edgeInitRow.hidden = NO;
+        self.edgePointRow.hidden = YES;
+        self.splitThirdsButton.hidden = !([area isEqualToString:@"bottom"] || [area isEqualToString:@"top"]);
+    }
+}
+
+- (void)inspectorActionChanged:(NSPopUpButton *)sender {
+    NSString *area = self.screenView.selectedArea ?: @"top";
     NSString *val = sender.selectedItem.representedObject;
-    if (!area || !val) return;
-
-    if (self.selectedDisplayID.length) {
-        NSMutableDictionary *custom = [[RZStore.shared customSnappingForDisplayID:self.selectedDisplayID] mutableCopy];
-        if (!custom) {
-            custom = [RZSnappingConfigForDisplay(nil, self.isPortrait, RZStore.shared.snapping) mutableCopy];
-            [custom removeObjectForKey:@"displays"];
-            [custom removeObjectForKey:@"isCustom"];
-        }
-        custom[area] = val;
-        [RZStore.shared setCustomSnapping:custom forDisplayID:self.selectedDisplayID];
-        [self reloadTargetPopup];
-        [self refresh];
-        [RZDisplaysUI.shared refresh];
-    } else {
-        NSMutableDictionary *s = RZStore.shared.snapping;
-        BOOL p = self.isPortrait;
-        if ([area isEqualToString:@"tl"])      s[p ? @"portraitTL" : @"landscapeTL"] = val;
-        else if ([area isEqualToString:@"tr"]) s[p ? @"portraitTR" : @"landscapeTR"] = val;
-        else if ([area isEqualToString:@"bl"]) s[p ? @"portraitBL" : @"landscapeBL"] = val;
-        else if ([area isEqualToString:@"br"]) s[p ? @"portraitBR" : @"landscapeBR"] = val;
-        else if ([area isEqualToString:@"top"]) s[p ? @"portraitTop" : @"landscapeTop"] = val;
-        else if ([area isEqualToString:@"bottom"]) s[p ? @"portraitBottom" : @"landscapeBottom"] = val;
-        else if ([area isEqualToString:@"left"]) s[p ? @"portraitLeft" : @"landscapeLeft"] = val;
-        else if ([area isEqualToString:@"right"]) s[p ? @"portraitRight" : @"landscapeRight"] = val;
-        [RZStore.shared save];
-        [self refresh];
+    if (area.length && val.length) {
+        [self setAction:val forArea:area];
     }
-
-    self.screenView.selectedArea = area;
-    [self.screenView setNeedsDisplay:YES];
-    [self updateStatusLabel];
 }
 
-- (void)customCornerSizeChanged {
-    NSInteger w = MAX(10, MIN(90, self.cornerWField.integerValue));
-    NSInteger h = MAX(10, MIN(90, self.cornerHField.integerValue));
-    self.cornerWField.integerValue = w;
-    self.cornerHField.integerValue = h;
+- (void)showMenuForArea:(NSString *)area atPoint:(NSPoint)p {
+    NSMenu *menu = [NSMenu new];
+    menu.autoenablesItems = NO;
+
+    NSDictionary *eff = RZSnappingConfigForDisplay(self.selectedDisplayID, self.isPortrait, RZStore.shared.snapping);
+    NSDictionary *pt = [self findEdgePoint:area inEff:eff outIndex:NULL];
+    NSString *currentVal = pt ? (pt[@"action"] ?: @"custom") : eff[area];
+    if (!currentVal.length) {
+        if ([area isEqualToString:@"top"]) currentVal = self.isPortrait ? @"topHalf" : @"maximize";
+        else if ([area isEqualToString:@"bottom"]) currentVal = self.isPortrait ? @"bottomHalf" : @"thirds";
+        else if ([area isEqualToString:@"left"] || [area isEqualToString:@"right"]) currentVal = [area stringByAppendingString:@"Half"];
+        else currentVal = @"quarters";
+    }
+
+    NSArray<NSArray<NSString *> *> *opts = RZOptionsForArea(area, self.isPortrait);
+    for (NSArray<NSString *> *opt in opts) {
+        NSString *title = opt[0];
+        NSString *val = opt[1];
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:@selector(contextMenuActionPicked:) keyEquivalent:@""];
+        item.target = self;
+        item.representedObject = @{@"area": area, @"val": val};
+        if ([val isEqualToString:currentVal] ||
+            ([val isEqualToString:@"none"] && RZIsDisabledAction(currentVal))) {
+            item.state = NSControlStateValueOn;
+        }
+        [menu addItem:item];
+    }
+
+    [menu popUpMenuPositioningItem:nil atLocation:p inView:self.screenView];
+}
+
+- (void)contextMenuActionPicked:(NSMenuItem *)sender {
+    NSDictionary *info = sender.representedObject;
+    NSString *area = info[@"area"];
+    NSString *val = info[@"val"];
+    if (area.length && val.length) {
+        [self setAction:val forArea:area];
+    }
+}
+
+- (void)setAction:(NSString *)val forArea:(NSString *)area {
+    if (!area.length || !val.length) return;
+
+    NSDictionary *effBefore = RZSnappingConfigForDisplay(self.selectedDisplayID, self.isPortrait, RZStore.shared.snapping);
+    [self mutateSnapping:^(NSMutableDictionary *target, BOOL isDisplay, NSString *pfx) {
+        if ([area hasPrefix:@"pt:"]) {
+            NSString *pid = [area substringFromIndex:3];
+            NSMutableArray *pts = [self ensureMaterializedEdgePointsForPointID:pid
+                                                                      inTarget:target
+                                                                     isDisplay:isDisplay
+                                                                           pfx:pfx
+                                                                     effBefore:effBefore];
+            for (NSMutableDictionary *pt in pts) {
+                if ([pt[@"id"] isEqualToString:pid]) {
+                    pt[@"action"] = val;
+                    NSDictionary *presetRect = RZZoneForCustomOrAction(val, nil);
+                    if (presetRect) pt[@"rect"] = presetRect;
+                    break;
+                }
+            }
+            return;
+        }
+
+        if (isDisplay) {
+            target[area] = val;
+        } else {
+            NSDictionary *keyMap = @{
+                @"tl": @"TL", @"tr": @"TR", @"bl": @"BL", @"br": @"BR",
+                @"top": @"Top", @"bottom": @"Bottom", @"left": @"Left", @"right": @"Right"
+            };
+            NSString *suffix = keyMap[area];
+            if (suffix) target[[pfx stringByAppendingString:suffix]] = val;
+        }
+
+        if ([val isEqualToString:@"custom"]) {
+            NSMutableDictionary *cr = [self mutableCustomRectsInTarget:target isDisplay:isDisplay pfx:pfx];
+            if (!cr[area]) {
+                NSDictionary *seed = RZZoneForArea(area, self.isPortrait, effBefore, self.screenView.templateZones, 0.5)
+                    ?: RZZone(0, 0, 0.5, 0.5);
+                cr[area] = [seed mutableCopy];
+            }
+        }
+    }];
+    self.screenView.selectedArea = area;
+    [self refresh];
+}
+
+- (void)applyCustomRect:(NSRect)normRect forSelection:(NSString *)area {
+    if (!area.length) area = @"top";
+    NSMutableDictionary *z = RZSanitizeCustomRect(RZZone(normRect.origin.x, normRect.origin.y,
+                                                         normRect.size.width, normRect.size.height));
+    if (!z) return;
+
+    NSDictionary *effBefore = RZSnappingConfigForDisplay(self.selectedDisplayID, self.isPortrait, RZStore.shared.snapping);
+    [self mutateSnapping:^(NSMutableDictionary *target, BOOL isDisplay, NSString *pfx) {
+        if ([area hasPrefix:@"pt:"]) {
+            NSString *pid = [area substringFromIndex:3];
+            NSMutableArray *pts = [self ensureMaterializedEdgePointsForPointID:pid
+                                                                      inTarget:target
+                                                                     isDisplay:isDisplay
+                                                                           pfx:pfx
+                                                                     effBefore:effBefore];
+            for (NSMutableDictionary *pt in pts) {
+                if ([pt[@"id"] isEqualToString:pid]) {
+                    pt[@"action"] = @"custom";
+                    pt[@"rect"] = z;
+                    break;
+                }
+            }
+        } else {
+            if (isDisplay) {
+                target[area] = @"custom";
+            } else {
+                NSDictionary *keyMap = @{
+                    @"tl": @"TL", @"tr": @"TR", @"bl": @"BL", @"br": @"BR",
+                    @"top": @"Top", @"bottom": @"Bottom", @"left": @"Left", @"right": @"Right"
+                };
+                NSString *suffix = keyMap[area];
+                if (suffix) target[[pfx stringByAppendingString:suffix]] = @"custom";
+            }
+            NSMutableDictionary *cr = [self mutableCustomRectsInTarget:target isDisplay:isDisplay pfx:pfx];
+            cr[area] = z;
+        }
+    }];
+    self.screenView.selectedArea = area;
+    [self refresh];
+}
+
+- (void)customRectFieldsChanged {
+    NSInteger w = MAX(5, MIN(100, self.rectWField.integerValue));
+    NSInteger h = MAX(5, MIN(100, self.rectHField.integerValue));
+    NSInteger x = MAX(0, MIN(100 - w, self.rectXField.integerValue));
+    NSInteger y = MAX(0, MIN(100 - h, self.rectYField.integerValue));
+    self.rectXField.integerValue = x;
+    self.rectYField.integerValue = y;
+    self.rectWField.integerValue = w;
+    self.rectHField.integerValue = h;
+
+    NSString *area = self.screenView.selectedArea ?: @"top";
+    [self applyCustomRect:NSMakeRect(x / 100.0, y / 100.0, w / 100.0, h / 100.0) forSelection:area];
+}
+
+- (void)splitEdgeClicked:(NSButton *)sender {
+    NSString *edge = self.screenView.selectedArea ?: @"bottom";
+    if (!([edge isEqualToString:@"top"] || [edge isEqualToString:@"bottom"] ||
+          [edge isEqualToString:@"left"] || [edge isEqualToString:@"right"])) {
+        return;
+    }
+    NSDictionary *effBefore = RZSnappingConfigForDisplay(self.selectedDisplayID, self.isPortrait, RZStore.shared.snapping);
+    NSDictionary *z1 = RZZoneForArea(edge, self.isPortrait, effBefore, self.screenView.templateZones, 0.25)
+        ?: RZZone(0, 0, 0.5, 1.0);
+    NSDictionary *z2 = ([edge isEqualToString:@"left"] ? RZZone(0, 0.5, 0.5, 0.5)
+        : ([edge isEqualToString:@"right"] ? RZZone(0.5, 0.5, 0.5, 0.5)
+        : RZZone(0.5, 0, 0.5, 1.0)));
+
+    NSString *id1 = [NSString stringWithFormat:@"%@-%@", edge, [[NSUUID UUID].UUIDString substringToIndex:4]];
+    NSString *id2 = [NSString stringWithFormat:@"%@-%@", edge, [[NSUUID UUID].UUIDString substringToIndex:4]];
+
+    [self mutateSnapping:^(NSMutableDictionary *target, BOOL isDisplay, NSString *pfx) {
+        NSMutableArray *pts = [self mutableEdgePointsInTarget:target isDisplay:isDisplay pfx:pfx];
+        [pts filterUsingPredicate:[NSPredicate predicateWithFormat:@"edge != %@", edge]];
+        [pts addObject:[@{@"id": id1, @"edge": edge, @"start": @0.0, @"end": @0.5,
+                          @"action": @"custom", @"rect": [z1 mutableCopy]} mutableCopy]];
+        [pts addObject:[@{@"id": id2, @"edge": edge, @"start": @0.5, @"end": @1.0,
+                          @"action": @"custom", @"rect": [z2 mutableCopy]} mutableCopy]];
+    }];
+    self.screenView.selectedArea = [@"pt:" stringByAppendingString:id2];
+    [self refresh];
+}
+
+- (void)splitThirdsClicked:(NSButton *)sender {
+    NSString *edge = ([self.screenView.selectedArea isEqualToString:@"top"]) ? @"top" : @"bottom";
+    NSMutableArray *thirdsPts = RZDefaultThirdsEdgePointsForEdge(edge);
+    NSString *firstID = thirdsPts.firstObject[@"id"];
+    [self mutateSnapping:^(NSMutableDictionary *target, BOOL isDisplay, NSString *pfx) {
+        NSMutableArray *pts = [self mutableEdgePointsInTarget:target isDisplay:isDisplay pfx:pfx];
+        [pts filterUsingPredicate:[NSPredicate predicateWithFormat:@"edge != %@", edge]];
+        [pts addObjectsFromArray:thirdsPts];
+    }];
+    self.screenView.selectedArea = [@"pt:" stringByAppendingString:(firstID ?: @"bottom-1")];
+    [self refresh];
+}
+
+- (void)splitSelectedEdgePointClicked:(NSButton *)sender {
+    NSString *area = self.screenView.selectedArea;
+    if (![area hasPrefix:@"pt:"]) return;
+    NSString *pid = [area substringFromIndex:3];
+    NSDictionary *effBefore = RZSnappingConfigForDisplay(self.selectedDisplayID, self.isPortrait, RZStore.shared.snapping);
+    __block NSString *newSelID = nil;
+    [self mutateSnapping:^(NSMutableDictionary *target, BOOL isDisplay, NSString *pfx) {
+        NSMutableArray *pts = [self ensureMaterializedEdgePointsForPointID:pid
+                                                                  inTarget:target
+                                                                 isDisplay:isDisplay
+                                                                       pfx:pfx
+                                                                 effBefore:effBefore];
+        for (NSUInteger i = 0; i < pts.count; i++) {
+            NSMutableDictionary *pt = pts[i];
+            if ([pt[@"id"] isEqualToString:pid]) {
+                double s = [pt[@"start"] doubleValue];
+                double e = [pt[@"end"] doubleValue];
+                if (e - s < 0.08) break;
+                double mid = round(((s + e) * 0.5) * 100.0) / 100.0;
+                pt[@"end"] = @(mid);
+                NSString *nid = [NSString stringWithFormat:@"%@-%@", pt[@"edge"],
+                                 [[NSUUID UUID].UUIDString substringToIndex:4]];
+                NSMutableDictionary *clone = [@{
+                    @"id": nid,
+                    @"edge": pt[@"edge"],
+                    @"start": @(mid),
+                    @"end": @(e),
+                    @"action": pt[@"action"] ?: @"custom",
+                    @"rect": [pt[@"rect"] mutableCopy] ?: RZZone(0, 0, 0.5, 0.5)
+                } mutableCopy];
+                [pts insertObject:clone atIndex:i + 1];
+                newSelID = nid;
+                break;
+            }
+        }
+    }];
+    if (newSelID) self.screenView.selectedArea = [@"pt:" stringByAppendingString:newSelID];
+    [self refresh];
+}
+
+- (void)deleteEdgePointClicked:(NSButton *)sender {
+    NSString *area = self.screenView.selectedArea;
+    if (![area hasPrefix:@"pt:"]) return;
+    NSString *pid = [area substringFromIndex:3];
+    NSDictionary *effBefore = RZSnappingConfigForDisplay(self.selectedDisplayID, self.isPortrait, RZStore.shared.snapping);
+    __block NSString *fallbackSel = @"top";
+    [self mutateSnapping:^(NSMutableDictionary *target, BOOL isDisplay, NSString *pfx) {
+        NSMutableArray *pts = [self ensureMaterializedEdgePointsForPointID:pid
+                                                                  inTarget:target
+                                                                 isDisplay:isDisplay
+                                                                       pfx:pfx
+                                                                 effBefore:effBefore];
+        NSString *edge = nil;
+        for (NSUInteger i = 0; i < pts.count; i++) {
+            if ([pts[i][@"id"] isEqualToString:pid]) {
+                edge = pts[i][@"edge"];
+                [pts removeObjectAtIndex:i];
+                break;
+            }
+        }
+        if (edge) {
+            fallbackSel = edge;
+            for (NSDictionary *rem in pts) {
+                if ([rem[@"edge"] isEqualToString:edge]) {
+                    fallbackSel = [@"pt:" stringByAppendingString:rem[@"id"]];
+                    break;
+                }
+            }
+        }
+    }];
+    self.screenView.selectedArea = fallbackSel;
+    [self refresh];
+}
+
+- (void)resetEdgePointsClicked:(NSButton *)sender {
+    NSString *area = self.screenView.selectedArea;
+    if (![area hasPrefix:@"pt:"]) return;
+    NSDictionary *eff = RZSnappingConfigForDisplay(self.selectedDisplayID, self.isPortrait, RZStore.shared.snapping);
+    NSDictionary *pt = [self findEdgePoint:area inEff:eff outIndex:NULL];
+    NSString *edge = pt[@"edge"] ?: @"bottom";
+    BOOL wasSynthetic = [pt[@"synthetic"] boolValue];
+    [self mutateSnapping:^(NSMutableDictionary *target, BOOL isDisplay, NSString *pfx) {
+        NSMutableArray *pts = [self mutableEdgePointsInTarget:target isDisplay:isDisplay pfx:pfx];
+        [pts filterUsingPredicate:[NSPredicate predicateWithFormat:@"edge != %@", edge]];
+        // If resetting synthetic thirds bands, collapse back to a single half bar on that edge
+        if (wasSynthetic && ([edge isEqualToString:@"bottom"] || [edge isEqualToString:@"top"])) {
+            NSString *val = [edge stringByAppendingString:@"Half"];
+            if (isDisplay) target[edge] = val;
+            else target[[pfx stringByAppendingString:[edge capitalizedString]]] = val;
+        }
+    }];
+    self.screenView.selectedArea = edge;
+    [self refresh];
+}
+
+- (void)edgeBandRangeChanged {
+    NSString *area = self.screenView.selectedArea;
+    if (![area hasPrefix:@"pt:"]) return;
+    NSString *pid = [area substringFromIndex:3];
+    NSInteger sPct = MAX(0, MIN(98, self.epStartField.integerValue));
+    NSInteger ePct = MAX(sPct + 2, MIN(100, self.epEndField.integerValue));
+    self.epStartField.integerValue = sPct;
+    self.epEndField.integerValue = ePct;
+
+    NSDictionary *effBefore = RZSnappingConfigForDisplay(self.selectedDisplayID, self.isPortrait, RZStore.shared.snapping);
+    [self mutateSnapping:^(NSMutableDictionary *target, BOOL isDisplay, NSString *pfx) {
+        NSMutableArray *pts = [self ensureMaterializedEdgePointsForPointID:pid
+                                                                  inTarget:target
+                                                                 isDisplay:isDisplay
+                                                                       pfx:pfx
+                                                                 effBefore:effBefore];
+        for (NSMutableDictionary *pt in pts) {
+            if ([pt[@"id"] isEqualToString:pid]) {
+                pt[@"start"] = @(sPct / 100.0);
+                pt[@"end"] = @(ePct / 100.0);
+                break;
+            }
+        }
+    }];
+    [self refresh];
+}
+
+- (void)presetHalvesClicked:(NSButton *)sender {
+    [self applyPresetNamed:@"halves"];
+}
+
+- (void)presetStandardClicked:(NSButton *)sender {
+    [self applyPresetNamed:@"standard"];
+}
+
+- (void)presetSideClicked:(NSButton *)sender {
+    [self applyPresetNamed:@"sideBySide"];
+}
+
+- (void)applyPresetNamed:(NSString *)presetName {
+    NSDictionary *presetDict = nil;
+    if ([presetName isEqualToString:@"halves"]) {
+        presetDict = @{
+            @"top": @"topHalf",
+            @"bottom": @"bottomHalf",
+            @"tl": @"topHalf",
+            @"tr": @"topHalf",
+            @"bl": @"bottomHalf",
+            @"br": @"bottomHalf",
+            @"left": @"leftHalf",
+            @"right": @"rightHalf"
+        };
+    } else if ([presetName isEqualToString:@"standard"]) {
+        presetDict = @{
+            @"top": self.isPortrait ? @"topHalf" : @"maximize",
+            @"bottom": self.isPortrait ? @"bottomHalf" : @"thirds",
+            @"tl": @"quarters",
+            @"tr": @"quarters",
+            @"bl": @"quarters",
+            @"br": @"quarters",
+            @"left": @"leftHalf",
+            @"right": @"rightHalf"
+        };
+    } else if ([presetName isEqualToString:@"sideBySide"]) {
+        presetDict = @{
+            @"top": @"maximize",
+            @"bottom": @"bottomHalf",
+            @"tl": @"leftHalf",
+            @"tr": @"rightHalf",
+            @"bl": @"leftHalf",
+            @"br": @"rightHalf",
+            @"left": @"leftHalf",
+            @"right": @"rightHalf"
+        };
+    }
+    if (!presetDict) return;
+
+    [self mutateSnapping:^(NSMutableDictionary *target, BOOL isDisplay, NSString *pfx) {
+        if (isDisplay) {
+            for (NSString *k in presetDict) target[k] = presetDict[k];
+            [target removeObjectForKey:@"customRects"];
+            target[@"edgePoints"] = @[];
+        } else {
+            target[[pfx stringByAppendingString:@"Top"]]    = presetDict[@"top"];
+            target[[pfx stringByAppendingString:@"Bottom"]] = presetDict[@"bottom"];
+            target[[pfx stringByAppendingString:@"Left"]]   = presetDict[@"left"];
+            target[[pfx stringByAppendingString:@"Right"]]  = presetDict[@"right"];
+            target[[pfx stringByAppendingString:@"TL"]]     = presetDict[@"tl"];
+            target[[pfx stringByAppendingString:@"TR"]]     = presetDict[@"tr"];
+            target[[pfx stringByAppendingString:@"BL"]]     = presetDict[@"bl"];
+            target[[pfx stringByAppendingString:@"BR"]]     = presetDict[@"br"];
+            [target removeObjectForKey:[pfx stringByAppendingString:@"CustomRects"]];
+            [target removeObjectForKey:[pfx stringByAppendingString:@"EdgePoints"]];
+        }
+    }];
+    if ([self.screenView.selectedArea hasPrefix:@"pt:"]) {
+        self.screenView.selectedArea = @"top";
+    }
+    [self refresh];
+}
+
+- (void)gridTemplateChanged:(NSPopUpButton *)sender {
+    NSInteger idx = sender.indexOfSelectedItem;
+    if (idx < 0) return;
 
     if (self.selectedDisplayID.length) {
-        NSMutableDictionary *custom = [[RZStore.shared customSnappingForDisplayID:self.selectedDisplayID] mutableCopy];
-        if (!custom) {
-            custom = [RZSnappingConfigForDisplay(nil, self.isPortrait, RZStore.shared.snapping) mutableCopy];
-            [custom removeObjectForKey:@"displays"];
-            [custom removeObjectForKey:@"isCustom"];
+        if (idx == 0) {
+            [RZStore.shared setTemplateUUID:nil forDisplayID:self.selectedDisplayID];
+        } else {
+            NSInteger tIdx = idx - 2;
+            if (tIdx >= 0 && tIdx < (NSInteger)RZStore.shared.templates.count) {
+                NSString *u = RZStore.shared.templates[tIdx].uuid;
+                [RZStore.shared setTemplateUUID:u forDisplayID:self.selectedDisplayID];
+            }
         }
-        custom[@"cornerCustomWidth"] = @(w);
-        custom[@"cornerCustomHeight"] = @(h);
-        [RZStore.shared setCustomSnapping:custom forDisplayID:self.selectedDisplayID];
-        [self reloadTargetPopup];
-        [self refresh];
-        [RZDisplaysUI.shared refresh];
     } else {
-        RZStore.shared.snapping[@"cornerCustomWidth"] = @(w);
-        RZStore.shared.snapping[@"cornerCustomHeight"] = @(h);
-        [RZStore.shared save];
-        [self refresh];
+        if (self.isPortrait) {
+            if (idx == 0) {
+                RZStore.shared.activePortraitUUID = nil;
+            } else {
+                NSInteger tIdx = idx - 2;
+                if (tIdx >= 0 && tIdx < (NSInteger)RZStore.shared.templates.count) {
+                    RZStore.shared.activePortraitUUID = RZStore.shared.templates[tIdx].uuid;
+                }
+            }
+        } else {
+            if (idx >= 0 && idx < (NSInteger)RZStore.shared.templates.count) {
+                RZStore.shared.activeUUID = RZStore.shared.templates[idx].uuid;
+            }
+        }
     }
+    [RZStore.shared save];
+    [RZHotkeys.shared resetCycle];
+    [self refresh];
+    [gApp rebuildMenu];
+}
+
+- (void)openGridEditor:(id)sender {
+    [RZSettings.shared openToTab:@"grids"];
+}
+
+@end
+
+#pragma mark - iCloud Sync & Preferences
+
+static NSString * const kRZCloudAutoSyncKey = @"RZCloudAutoSync";
+static NSString * const kRZCloudLastSyncAtKey = @"RZCloudLastSyncAt";
+
+static NSData *RZReadCoordinatedData(NSURL *url, NSError **outError) {
+    if (!url) return nil;
+    NSFileCoordinator *coord = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+    __block NSData *result = nil;
+    __block NSError *readErr = nil;
+    NSError *coordErr = nil;
+    [coord coordinateReadingItemAtURL:url options:NSFileCoordinatorReadingWithoutChanges error:&coordErr byAccessor:^(NSURL *newURL) {
+        result = [NSData dataWithContentsOfURL:newURL options:0 error:&readErr];
+    }];
+    if (outError) *outError = coordErr ?: readErr;
+    return result;
+}
+
+static BOOL RZWriteCoordinatedData(NSURL *url, NSData *data, NSError **outError) {
+    if (!url || !data) return NO;
+    NSFileCoordinator *coord = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+    __block BOOL ok = NO;
+    __block NSError *writeErr = nil;
+    NSError *coordErr = nil;
+    [coord coordinateWritingItemAtURL:url options:NSFileCoordinatorWritingForReplacing error:&coordErr byAccessor:^(NSURL *newURL) {
+        ok = [data writeToURL:newURL options:NSDataWritingAtomic error:&writeErr];
+    }];
+    if (outError) *outError = coordErr ?: writeErr;
+    return ok;
+}
+
+static NSString *RZCurrentDeviceName(void) {
+    NSString *hn = NSProcessInfo.processInfo.hostName;
+    if (!hn.length) return @"Mac";
+    NSString *shortName = [[hn componentsSeparatedByString:@"."] firstObject];
+    return shortName.length ? shortName : @"Mac";
+}
+
+/**
+ * Syncs active RectZones settings automatically with the user's iCloud Drive
+ * folder (`~/Library/Mobile Documents/com~apple~CloudDocs/RectZones/`) using
+ * NSFileCoordinator so ad-hoc signed builds work without CloudKit entitlements.
+ */
+@interface RZCloudSync : NSObject
+@property (nonatomic, strong) dispatch_queue_t queue;
+@property (nonatomic) NSInteger pushGen;
+@property (nonatomic) BOOL applyingRemote;
++ (instancetype)shared;
+- (BOOL)isAvailable;
+- (NSURL *)cloudDriveRootURL;
+- (NSURL *)rectZonesCloudDirURL;
+- (NSURL *)activeConfigURL;
+- (BOOL)isAutoSyncEnabled;
+- (void)setAutoSyncEnabled:(BOOL)enabled;
+- (NSString *)lastSyncTimestamp;
+- (void)checkRemoteExistsWithCompletion:(void (^)(BOOL exists))completion;
+- (void)pushActiveConfig:(NSDictionary *)cfg completion:(void (^)(BOOL ok, NSString *errorMsg))completion;
+- (void)pullActiveConfigWithCompletion:(void (^)(BOOL ok, NSString *errorMsg))completion;
+- (void)pullIfNewerOnLaunchWithCompletion:(void (^)(BOOL updated))completion;
+- (void)scheduleAutoPushWithConfig:(NSDictionary *)cfg;
+- (void)applyConfigAndRefreshUI:(NSDictionary *)cfg markRemote:(BOOL)markRemote;
+@end
+
+@implementation RZCloudSync
+
++ (instancetype)shared {
+    static RZCloudSync *s;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        s = [RZCloudSync new];
+        s.queue = dispatch_queue_create("app.rectzones.cloudsync", DISPATCH_QUEUE_SERIAL);
+    });
+    return s;
+}
+
+- (NSURL *)cloudDriveRootURL {
+    NSString *p = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Mobile Documents/com~apple~CloudDocs"];
+    return [NSURL fileURLWithPath:p isDirectory:YES];
+}
+
+- (NSURL *)rectZonesCloudDirURL {
+    return [[self cloudDriveRootURL] URLByAppendingPathComponent:@"RectZones" isDirectory:YES];
+}
+
+- (NSURL *)activeConfigURL {
+    return [[self rectZonesCloudDirURL] URLByAppendingPathComponent:@"active-config.json" isDirectory:NO];
+}
+
+- (BOOL)isAvailable {
+    if (!NSFileManager.defaultManager.ubiquityIdentityToken) return NO;
+    BOOL isDir = NO;
+    return [NSFileManager.defaultManager fileExistsAtPath:[self cloudDriveRootURL].path isDirectory:&isDir] && isDir;
+}
+
+- (BOOL)isAutoSyncEnabled {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:kRZCloudAutoSyncKey];
+}
+
+- (void)setAutoSyncEnabled:(BOOL)enabled {
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kRZCloudAutoSyncKey];
+}
+
+- (NSString *)lastSyncTimestamp {
+    return [[NSUserDefaults standardUserDefaults] stringForKey:kRZCloudLastSyncAtKey] ?: @"";
+}
+
+- (void)recordSyncTimestamp {
+    [[NSUserDefaults standardUserDefaults] setObject:RZLogTimestamp(NSDate.date) forKey:kRZCloudLastSyncAtKey];
+}
+
+- (BOOL)ensureDirectory:(NSError **)outError {
+    return [NSFileManager.defaultManager createDirectoryAtURL:[self rectZonesCloudDirURL]
+                                  withIntermediateDirectories:YES attributes:nil error:outError];
+}
+
+- (BOOL)remoteConfigFilePresent {
+    NSURL *url = [self activeConfigURL];
+    if ([NSFileManager.defaultManager fileExistsAtPath:url.path]) return YES;
+    NSURL *evicted = [[self rectZonesCloudDirURL] URLByAppendingPathComponent:@".active-config.json.icloud" isDirectory:NO];
+    return [NSFileManager.defaultManager fileExistsAtPath:evicted.path];
+}
+
+- (void)applyConfigAndRefreshUI:(NSDictionary *)cfg markRemote:(BOOL)markRemote {
+    if (![cfg isKindOfClass:NSDictionary.class]) return;
+    void (^applyBlock)(void) = ^{
+        self.applyingRemote = markRemote;
+        [RZStore.shared applyConfigDictionary:cfg save:YES];
+        self.applyingRemote = NO;
+        [RZHotkeys.shared reload];
+        [RZDrag.shared reloadEventTap];
+        [RZMonitorsUI.shared refresh];
+        [RZShortcutsUI.shared viewRefreshed];
+        [RZEditor.shared viewRefreshed];
+        [RZGeneralUI.shared refresh];
+        [gApp rebuildMenu];
+    };
+    if (NSThread.isMainThread) {
+        applyBlock();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), applyBlock);
+    }
+}
+
+- (void)checkRemoteExistsWithCompletion:(void (^)(BOOL))completion {
+    dispatch_async(self.queue, ^{
+        BOOL exists = [self isAvailable] && [self remoteConfigFilePresent];
+        if (exists) {
+            [NSFileManager.defaultManager startDownloadingUbiquitousItemAtURL:[self activeConfigURL] error:nil];
+        }
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(exists); });
+    });
+}
+
+- (void)pushActiveConfig:(NSDictionary *)cfg completion:(void (^)(BOOL, NSString *))completion {
+    NSDictionary *snapshot = cfg ?: [RZStore.shared currentConfigDictionary];
+    NSString *device = RZCurrentDeviceName();
+    NSInteger scCount = MAX(1, (NSInteger)NSScreen.screens.count);
+    dispatch_async(self.queue, ^{
+        if (![self isAvailable]) {
+            if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, @"iCloud Drive is unavailable."); });
+            return;
+        }
+        NSError *err = nil;
+        if (![self ensureDirectory:&err]) {
+            NSString *msg = err.localizedDescription ?: @"Could not create iCloud Drive folder.";
+            if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, msg); });
+            return;
+        }
+        NSDictionary *wrapped = RZSetupDictionary(snapshot, @"RectZones Sync", device, scCount, NSDate.date);
+        NSData *data = [NSJSONSerialization dataWithJSONObject:wrapped options:NSJSONWritingPrettyPrinted error:&err];
+        BOOL ok = data ? RZWriteCoordinatedData([self activeConfigURL], data, &err) : NO;
+        if (ok) {
+            [self recordSyncTimestamp];
+            RZLog(@"cloud: saved active-config.json to iCloud Drive");
+        }
+        NSString *msg = ok ? nil : (err.localizedDescription ?: @"Failed to save settings to iCloud Drive.");
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(ok, msg); });
+    });
+}
+
+- (void)pullActiveConfigWithCompletion:(void (^)(BOOL, NSString *))completion {
+    dispatch_async(self.queue, ^{
+        if (![self isAvailable]) {
+            if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, @"iCloud Drive is unavailable."); });
+            return;
+        }
+        NSURL *url = [self activeConfigURL];
+        [NSFileManager.defaultManager startDownloadingUbiquitousItemAtURL:url error:nil];
+        if (![NSFileManager.defaultManager fileExistsAtPath:url.path]) {
+            if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, @"No saved settings found in iCloud Drive."); });
+            return;
+        }
+        NSError *err = nil;
+        NSData *data = RZReadCoordinatedData(url, &err);
+        id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:&err] : nil;
+        if (![parsed isKindOfClass:NSDictionary.class]) {
+            NSString *msg = err.localizedDescription ?: @"Could not read iCloud Drive settings.";
+            if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, msg); });
+            return;
+        }
+        [self applyConfigAndRefreshUI:(NSDictionary *)parsed markRemote:YES];
+        [self recordSyncTimestamp];
+        RZLog(@"cloud: loaded active-config.json from iCloud Drive");
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(YES, nil); });
+    });
+}
+
+- (void)pullIfNewerOnLaunchWithCompletion:(void (^)(BOOL))completion {
+    if (![self isAutoSyncEnabled]) {
+        if (completion) completion(NO);
+        return;
+    }
+    NSString *localPath = [RZStore.shared path];
+    dispatch_async(self.queue, ^{
+        if (![self isAvailable]) {
+            if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
+            return;
+        }
+        NSURL *url = [self activeConfigURL];
+        [NSFileManager.defaultManager startDownloadingUbiquitousItemAtURL:url error:nil];
+        if (![NSFileManager.defaultManager fileExistsAtPath:url.path]) {
+            if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
+            return;
+        }
+        NSDictionary *cloudAttrs = [NSFileManager.defaultManager attributesOfItemAtPath:url.path error:nil];
+        NSDictionary *localAttrs = [NSFileManager.defaultManager attributesOfItemAtPath:localPath error:nil];
+        NSDate *cloudMod = cloudAttrs[NSFileModificationDate];
+        NSDate *localMod = localAttrs[NSFileModificationDate];
+        if (cloudMod && (!localMod || [cloudMod timeIntervalSinceDate:localMod] > 2.0)) {
+            NSData *data = RZReadCoordinatedData(url, nil);
+            id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+            if ([parsed isKindOfClass:NSDictionary.class]) {
+                [self applyConfigAndRefreshUI:(NSDictionary *)parsed markRemote:YES];
+                [self recordSyncTimestamp];
+                RZLog(@"cloud: synced newer config from iCloud Drive");
+                if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(YES); });
+                return;
+            }
+        }
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
+    });
+}
+
+- (void)scheduleAutoPushWithConfig:(NSDictionary *)cfg {
+    if (![self isAutoSyncEnabled] || self.applyingRemote || !cfg) return;
+    NSInteger gen = 0;
+    @synchronized(self) {
+        gen = ++self.pushGen;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), self.queue, ^{
+        NSInteger latest = 0;
+        @synchronized(self) { latest = self.pushGen; }
+        if (gen != latest) return;
+        [self pushActiveConfig:cfg completion:nil];
+    });
+}
+
+@end
+
+static void RZCloudSyncScheduleAutoPush(NSDictionary *cfg) {
+    [RZCloudSync.shared scheduleAutoPushWithConfig:cfg];
+}
+
+static BOOL RZCloudSyncIsApplyingRemote(void) {
+    return RZCloudSync.shared.applyingRemote;
+}
+
+/** Live sample swatch showing the active snap highlight color and overlay style. */
+@interface RZPreviewHighlightSampleView : NSView
+@property (nonatomic, copy) NSString *previewStyle;
+@property (nonatomic, strong) NSColor *previewColor;
+@end
+
+@implementation RZPreviewHighlightSampleView
+- (void)drawRect:(NSRect)dirtyRect {
+    NSRect b = self.bounds;
+    // Simulated desktop card
+    NSBezierPath *bg = [NSBezierPath bezierPathWithRoundedRect:NSInsetRect(b, 0.5, 0.5) xRadius:8 yRadius:8];
+    [[NSColor colorWithCalibratedRed:0.13 green:0.16 blue:0.22 alpha:1.0] setFill];
+    [bg fill];
+    [[[NSColor separatorColor] colorWithAlphaComponent:0.55] setStroke];
+    bg.lineWidth = 1.0;
+    [bg stroke];
+
+    // Mock background app window underneath so user sees translucent vs outline clearly
+    NSRect win = NSMakeRect(b.size.width * 0.28, b.size.height * 0.22, b.size.width * 0.52, b.size.height * 0.56);
+    [[NSColor colorWithCalibratedWhite:0.93 alpha:0.92] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:win xRadius:5 yRadius:5] fill];
+    NSRect bar = NSMakeRect(win.origin.x + 8, NSMaxY(win) - 12, win.size.width * 0.55, 4);
+    [[NSColor colorWithCalibratedWhite:0.62 alpha:0.85] setFill];
+    [[NSBezierPath bezierPathWithRoundedRect:bar xRadius:2 yRadius:2] fill];
+
+    // Half-screen snap preview highlight overlay
+    NSRect fp = NSMakeRect(8, 8, floor((b.size.width - 16) * 0.52), b.size.height - 16);
+    RZDrawPreviewBox(fp, self.previewColor ?: NSColor.controlAccentColor, self.previewStyle ?: @"translucent", 6.0);
+}
+@end
+
+static NSArray<NSArray *> *RZHighlightColorPresets(void) {
+    return @[
+        @[@"System Accent (macOS)", @"accent"],
+        @[@"Blue",     @"#0A84FF"],
+        @[@"Purple",   @"#AF52DE"],
+        @[@"Pink",     @"#FF375F"],
+        @[@"Red",      @"#FF453A"],
+        @[@"Orange",   @"#FF9F0A"],
+        @[@"Yellow",   @"#FFD60A"],
+        @[@"Green",    @"#30D158"],
+        @[@"Teal",     @"#64D2FF"],
+        @[@"Graphite", @"#8E8E93"],
+    ];
+}
+
+/**
+ * Settings tab for general preferences: iCloud sync, JSON import/export,
+ * startup/snapping behavior, and snap preview highlight customization.
+ */
+@interface RZGeneralUI ()
+@property (nonatomic, strong) NSView *view;
+@property (nonatomic, strong) NSButton *saveToCloudCheckbox;
+@property (nonatomic, strong) NSTextField *cloudStatusLabel;
+@property (nonatomic, strong) NSButton *launchAtLoginCheckbox;
+@property (nonatomic, strong) NSButton *restoreOnUnsnapCheckbox;
+@property (nonatomic, strong) NSPopUpButton *snapDelayPopup;
+@property (nonatomic, strong) NSPopUpButton *colorPresetPopup;
+@property (nonatomic, strong) NSColorWell *colorWell;
+@property (nonatomic, strong) NSSegmentedControl *styleSegmented;
+@property (nonatomic, strong) NSTextField *styleDescLabel;
+@property (nonatomic, strong) RZPreviewHighlightSampleView *sampleView;
+@end
+
+@implementation RZGeneralUI
+
++ (instancetype)shared {
+    static RZGeneralUI *s;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ s = [RZGeneralUI new]; });
+    return s;
+}
+
+- (NSView *)viewRefreshed {
+    if (!self.view) [self build];
+    [self refresh];
+    return self.view;
+}
+
+- (void)build {
+    const CGFloat width = 920;
+    const CGFloat height = 560;
+    const CGFloat cardX = 110;
+    const CGFloat cardW = width - 2 * cardX;
+
+    NSView *c = [[RZFlippedView alloc] initWithFrame:NSMakeRect(0, 0, width, height)];
+    c.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+
+    CGFloat y = 20;
+    NSTextField *title = [NSTextField labelWithString:@"General Settings"];
+    title.font = [NSFont boldSystemFontOfSize:14];
+    title.frame = NSMakeRect(cardX, y, cardW, 20);
+    [c addSubview:title];
+    y += 32;
+
+    NSBox *(^makeCard)(CGFloat, CGFloat) = ^NSBox *(CGFloat cy, CGFloat ch) {
+        NSBox *b = [[NSBox alloc] initWithFrame:NSMakeRect(cardX, cy, cardW, ch)];
+        b.boxType = NSBoxCustom;
+        b.cornerRadius = 10;
+        b.borderWidth = 1;
+        b.borderColor = [NSColor.separatorColor colorWithAlphaComponent:0.55];
+        b.fillColor = [NSColor.controlBackgroundColor colorWithAlphaComponent:0.55];
+        [c addSubview:b];
+        return b;
+    };
+
+    // Card 1: Save to iCloud + Import / Export (single horizontal row)
+    CGFloat c1Y = y, c1H = 60;
+    makeCard(c1Y, c1H);
+
+    self.saveToCloudCheckbox = [NSButton checkboxWithTitle:@"Save to iCloud"
+                                                    target:self
+                                                    action:@selector(saveToCloudToggled:)];
+    self.saveToCloudCheckbox.font = [NSFont boldSystemFontOfSize:13];
+    self.saveToCloudCheckbox.frame = NSMakeRect(cardX + 18, c1Y + 19, 140, 22);
+    [c addSubview:self.saveToCloudCheckbox];
+
+    self.cloudStatusLabel = [NSTextField labelWithString:@""];
+    self.cloudStatusLabel.font = [NSFont systemFontOfSize:11];
+    self.cloudStatusLabel.textColor = NSColor.secondaryLabelColor;
+    self.cloudStatusLabel.frame = NSMakeRect(cardX + 162, c1Y + 21, cardW - 384, 18);
+    [c addSubview:self.cloudStatusLabel];
+
+    NSButton *importBtn = [NSButton buttonWithTitle:@"Import…" target:self action:@selector(importClicked:)];
+    importBtn.bezelStyle = NSBezelStyleRounded;
+    importBtn.frame = NSMakeRect(cardX + cardW - 210, c1Y + 16, 92, 28);
+    [c addSubview:importBtn];
+
+    NSButton *exportBtn = [NSButton buttonWithTitle:@"Export…" target:self action:@selector(exportClicked:)];
+    exportBtn.bezelStyle = NSBezelStyleRounded;
+    exportBtn.frame = NSMakeRect(cardX + cardW - 110, c1Y + 16, 92, 28);
+    [c addSubview:exportBtn];
+    y += c1H + 16;
+
+    // Card 2: Startup & Snapping Behavior
+    CGFloat c2Y = y, c2H = 152;
+    makeCard(c2Y, c2H);
+
+    NSTextField *behTitle = [NSTextField labelWithString:@"Startup & Snapping Behavior"];
+    behTitle.font = [NSFont boldSystemFontOfSize:13];
+    behTitle.frame = NSMakeRect(cardX + 18, c2Y + 16, cardW - 36, 18);
+    [c addSubview:behTitle];
+
+    self.launchAtLoginCheckbox = [NSButton checkboxWithTitle:@"Start on startup (Launch at login)"
+                                                      target:self
+                                                      action:@selector(launchAtLoginToggled:)];
+    self.launchAtLoginCheckbox.frame = NSMakeRect(cardX + 18, c2Y + 46, 300, 20);
+    [c addSubview:self.launchAtLoginCheckbox];
+
+    self.restoreOnUnsnapCheckbox = [NSButton checkboxWithTitle:@"Restore size when unsnapped"
+                                                        target:self
+                                                        action:@selector(restoreOnUnsnapToggled:)];
+    self.restoreOnUnsnapCheckbox.frame = NSMakeRect(cardX + 18, c2Y + 76, 300, 20);
+    [c addSubview:self.restoreOnUnsnapCheckbox];
+
+    NSTextField *delayLabel = [NSTextField labelWithString:@"Snap Delay:"];
+    delayLabel.font = [NSFont systemFontOfSize:12];
+    delayLabel.frame = NSMakeRect(cardX + 18, c2Y + 111, 88, 18);
+    [c addSubview:delayLabel];
+
+    self.snapDelayPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(cardX + 110, c2Y + 106, 240, 26) pullsDown:NO];
+    self.snapDelayPopup.target = self;
+    self.snapDelayPopup.action = @selector(snapDelayChanged:);
+    [self.snapDelayPopup addItemWithTitle:@"0 ms (Zero Delay / Instant)"];
+    self.snapDelayPopup.lastItem.representedObject = @0;
+    [self.snapDelayPopup addItemWithTitle:@"50 ms (Fast)"];
+    self.snapDelayPopup.lastItem.representedObject = @50;
+    [self.snapDelayPopup addItemWithTitle:@"120 ms (Standard)"];
+    self.snapDelayPopup.lastItem.representedObject = @120;
+    [self.snapDelayPopup addItemWithTitle:@"250 ms (Deliberate)"];
+    self.snapDelayPopup.lastItem.representedObject = @250;
+    [c addSubview:self.snapDelayPopup];
+    y += c2H + 16;
+
+    // Card 3: Snap Preview Highlights
+    CGFloat c3Y = y, c3H = 212;
+    makeCard(c3Y, c3H);
+
+    NSTextField *pvTitle = [NSTextField labelWithString:@"Snap Preview Highlights"];
+    pvTitle.font = [NSFont boldSystemFontOfSize:13];
+    pvTitle.frame = NSMakeRect(cardX + 18, c3Y + 16, cardW - 36, 18);
+    [c addSubview:pvTitle];
+
+    NSTextField *pvSub = [NSTextField wrappingLabelWithString:
+        @"Defaults to your macOS Accent Color with a translucent tint. Switch to Outline Only to remove the translucent fill."];
+    pvSub.font = [NSFont systemFontOfSize:11];
+    pvSub.textColor = NSColor.secondaryLabelColor;
+    pvSub.frame = NSMakeRect(cardX + 18, c3Y + 38, cardW - 36, 20);
+    [c addSubview:pvSub];
+
+    CGFloat leftW = cardW - 244;
+
+    NSTextField *colLbl = [NSTextField labelWithString:@"Highlight Color:"];
+    colLbl.font = [NSFont systemFontOfSize:12];
+    colLbl.frame = NSMakeRect(cardX + 18, c3Y + 78, 108, 20);
+    [c addSubview:colLbl];
+
+    self.colorPresetPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(cardX + 128, c3Y + 74, leftW - 180, 26) pullsDown:NO];
+    for (NSArray *pair in RZHighlightColorPresets()) {
+        [self.colorPresetPopup addItemWithTitle:pair[0]];
+        self.colorPresetPopup.lastItem.representedObject = pair[1];
+    }
+    [self.colorPresetPopup.menu addItem:NSMenuItem.separatorItem];
+    [self.colorPresetPopup addItemWithTitle:@"Custom Color…"];
+    self.colorPresetPopup.lastItem.representedObject = @"custom";
+    self.colorPresetPopup.target = self;
+    self.colorPresetPopup.action = @selector(colorPresetChanged:);
+    [c addSubview:self.colorPresetPopup];
+
+    self.colorWell = [[NSColorWell alloc] initWithFrame:NSMakeRect(cardX + leftW - 44, c3Y + 75, 44, 24)];
+    self.colorWell.target = self;
+    self.colorWell.action = @selector(colorWellChanged:);
+    [c addSubview:self.colorWell];
+
+    NSTextField *styLbl = [NSTextField labelWithString:@"Overlay Style:"];
+    styLbl.font = [NSFont systemFontOfSize:12];
+    styLbl.frame = NSMakeRect(cardX + 18, c3Y + 118, 108, 20);
+    [c addSubview:styLbl];
+
+    self.styleSegmented = [NSSegmentedControl segmentedControlWithLabels:@[@"Translucent", @"Subtle", @"Outline Only"]
+                                                            trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                                  target:self
+                                                                  action:@selector(previewStyleChanged:)];
+    self.styleSegmented.frame = NSMakeRect(cardX + 128, c3Y + 114, leftW - 128, 26);
+    [c addSubview:self.styleSegmented];
+
+    self.styleDescLabel = [NSTextField wrappingLabelWithString:@""];
+    self.styleDescLabel.font = [NSFont systemFontOfSize:11];
+    self.styleDescLabel.textColor = NSColor.secondaryLabelColor;
+    self.styleDescLabel.frame = NSMakeRect(cardX + 128, c3Y + 150, leftW - 128, 36);
+    [c addSubview:self.styleDescLabel];
+
+    self.sampleView = [[RZPreviewHighlightSampleView alloc] initWithFrame:NSMakeRect(cardX + cardW - 210, c3Y + 72, 190, 118)];
+    [c addSubview:self.sampleView];
+
+    self.view = c;
+}
+
+- (void)refresh {
+    if (!self.view) return;
+    BOOL avail = [RZCloudSync.shared isAvailable];
+    BOOL autoSync = [RZCloudSync.shared isAutoSyncEnabled];
+    self.saveToCloudCheckbox.enabled = avail;
+    self.saveToCloudCheckbox.state = autoSync ? NSControlStateValueOn : NSControlStateValueOff;
+
+    if (!avail) {
+        self.cloudStatusLabel.stringValue = @"● iCloud Drive unavailable";
+        self.cloudStatusLabel.textColor = NSColor.systemOrangeColor;
+    } else if (autoSync) {
+        self.cloudStatusLabel.stringValue = @"● Synced";
+        self.cloudStatusLabel.textColor = NSColor.systemGreenColor;
+    } else {
+        self.cloudStatusLabel.stringValue = @"";
+    }
+
+    self.launchAtLoginCheckbox.state = [RZLaunchAtLogin isEnabled] ? NSControlStateValueOn : NSControlStateValueOff;
+    self.restoreOnUnsnapCheckbox.state = [RZStore.shared restoreOnUnsnap] ? NSControlStateValueOn : NSControlStateValueOff;
+    NSInteger currentMs = [RZStore.shared snapDelayMs];
+    NSInteger selIdx = 0;
+    for (NSInteger i = 0; i < self.snapDelayPopup.numberOfItems; i++) {
+        NSMenuItem *item = [self.snapDelayPopup itemAtIndex:i];
+        if ([item.representedObject isKindOfClass:NSNumber.class] &&
+            [item.representedObject integerValue] == currentMs) {
+            selIdx = i;
+            break;
+        }
+    }
+    [self.snapDelayPopup selectItemAtIndex:selIdx];
+
+    NSString *colorSpec = [RZStore.shared previewColor];
+    NSString *styleSpec = [RZStore.shared previewStyle];
+    NSColor *resolved = RZColorFromSpec(colorSpec);
+
+    NSInteger selPreset = -1;
+    NSArray<NSArray *> *presets = RZHighlightColorPresets();
+    for (NSUInteger i = 0; i < presets.count; i++) {
+        if ([presets[i][1] caseInsensitiveCompare:colorSpec] == NSOrderedSame) {
+            selPreset = (NSInteger)i;
+            break;
+        }
+    }
+    if (selPreset >= 0) {
+        [self.colorPresetPopup selectItemAtIndex:selPreset];
+    } else {
+        [self.colorPresetPopup selectItemAtIndex:self.colorPresetPopup.numberOfItems - 1];
+    }
+    self.colorWell.color = resolved;
+
+    NSInteger segIdx = 0;
+    if ([styleSpec isEqualToString:@"subtle"]) {
+        segIdx = 1;
+        self.styleDescLabel.stringValue = @"Low-opacity fill with a thin border so the underlying window stays bright.";
+    } else if ([styleSpec isEqualToString:@"outline"]) {
+        segIdx = 2;
+        self.styleDescLabel.stringValue = @"Border stroke only — skips full-area translucent overlay blending.";
+    } else {
+        segIdx = 0;
+        self.styleDescLabel.stringValue = @"Standard translucent highlight fill with an opaque accent border.";
+    }
+    [self.styleSegmented setSelectedSegment:segIdx];
+
+    self.sampleView.previewColor = resolved;
+    self.sampleView.previewStyle = styleSpec;
+    self.sampleView.needsDisplay = YES;
+}
+
+- (void)showCloudStatus:(NSString *)msg isError:(BOOL)isErr {
+    self.cloudStatusLabel.stringValue = msg ?: @"";
+    self.cloudStatusLabel.textColor = isErr ? NSColor.systemRedColor : NSColor.controlAccentColor;
+}
+
+- (void)launchAtLoginToggled:(NSButton *)sender {
+    BOOL enable = (sender.state == NSControlStateValueOn);
+    NSError *error = nil;
+    BOOL ok = [RZLaunchAtLogin setEnabled:enable error:&error];
+    if (!ok) {
+        RZLog(@"Failed to change launch at login: %@", error);
+        sender.state = [RZLaunchAtLogin isEnabled] ? NSControlStateValueOn : NSControlStateValueOff;
+        if (error) {
+            NSAlert *alert = [NSAlert new];
+            alert.messageText = @"Could not update Login Items";
+            alert.informativeText = error.localizedDescription ?: @"An error occurred while updating startup settings.";
+            [alert runModal];
+        }
+    } else {
+        RZLog(@"Launch at login set to: %d", enable);
+    }
+    if (gApp) [gApp rebuildMenu];
+}
+
+- (void)restoreOnUnsnapToggled:(NSButton *)sender {
+    BOOL enable = (sender.state == NSControlStateValueOn);
+    [RZStore.shared setRestoreOnUnsnap:enable];
+    RZLog(@"Restore on unsnap set to: %d", enable);
+}
+
+- (void)snapDelayChanged:(NSPopUpButton *)sender {
+    NSNumber *val = sender.selectedItem.representedObject;
+    if ([val isKindOfClass:NSNumber.class]) {
+        [RZStore.shared setSnapDelayMs:[val integerValue]];
+        RZLog(@"Snap delay set to %ld ms", (long)[val integerValue]);
+    }
+}
+
+- (void)saveToCloudToggled:(NSButton *)sender {
+    BOOL wantOn = (sender.state == NSControlStateValueOn);
+    if (!wantOn) {
+        [RZCloudSync.shared setAutoSyncEnabled:NO];
+        RZLog(@"cloud: Save to iCloud disabled");
+        [self refresh];
+        return;
+    }
+
+    __weak typeof(self) ws = self;
+    sender.enabled = NO;
+    [RZCloudSync.shared checkRemoteExistsWithCompletion:^(BOOL exists) {
+        ws.saveToCloudCheckbox.enabled = [RZCloudSync.shared isAvailable];
+        if (!exists) {
+            [RZCloudSync.shared setAutoSyncEnabled:YES];
+            [RZCloudSync.shared pushActiveConfig:nil completion:^(BOOL ok, NSString *err) {
+                [ws refresh];
+                if (!ok) [ws showCloudStatus:(err ?: @"Save failed") isError:YES];
+            }];
+            return;
+        }
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = @"Settings already exist in iCloud Drive";
+        alert.informativeText = @"Load your saved iCloud Drive settings onto this Mac, or keep and upload this Mac's current settings?";
+        [alert addButtonWithTitle:@"Load from iCloud"];
+        [alert addButtonWithTitle:@"Use This Mac's Settings"];
+        [alert addButtonWithTitle:@"Cancel"];
+        NSModalResponse resp = [alert runModal];
+        if (resp == NSAlertFirstButtonReturn) {
+            [RZCloudSync.shared setAutoSyncEnabled:YES];
+            [RZCloudSync.shared pullActiveConfigWithCompletion:^(BOOL ok, NSString *err) {
+                [ws refresh];
+                if (!ok) [ws showCloudStatus:(err ?: @"Load failed") isError:YES];
+            }];
+        } else if (resp == NSAlertSecondButtonReturn) {
+            [RZCloudSync.shared setAutoSyncEnabled:YES];
+            [RZCloudSync.shared pushActiveConfig:nil completion:^(BOOL ok, NSString *err) {
+                [ws refresh];
+                if (!ok) [ws showCloudStatus:(err ?: @"Save failed") isError:YES];
+            }];
+        } else {
+            ws.saveToCloudCheckbox.state = NSControlStateValueOff;
+            [ws refresh];
+        }
+    }];
+}
+
+- (void)colorPresetChanged:(NSPopUpButton *)sender {
+    NSString *val = sender.selectedItem.representedObject;
+    if (![val isKindOfClass:NSString.class]) return;
+    if ([val isEqualToString:@"custom"]) {
+        [self.colorWell activate:YES];
+        return;
+    }
+    [RZStore.shared setPreviewColor:val];
+    [self refresh];
+}
+
+- (void)colorWellChanged:(NSColorWell *)sender {
+    NSString *hex = RZHexFromColor(sender.color);
+    [RZStore.shared setPreviewColor:hex];
+    [self refresh];
+}
+
+- (void)previewStyleChanged:(NSSegmentedControl *)sender {
+    NSInteger idx = sender.selectedSegment;
+    NSString *style = (idx == 1) ? @"subtle" : ((idx == 2) ? @"outline" : @"translucent");
+    [RZStore.shared setPreviewStyle:style];
+    [self refresh];
+}
+
+- (void)importClicked:(id)sender {
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.allowedContentTypes = @[];
+    panel.allowsMultipleSelection = NO;
+    panel.canChooseDirectories = NO;
+    panel.message = @"Choose a RectZones setup (.json) file to import";
+    if ([panel runModal] != NSModalResponseOK || !panel.URL) return;
+
+    NSData *data = [NSData dataWithContentsOfURL:panel.URL];
+    id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    if (![parsed isKindOfClass:NSDictionary.class]) {
+        [self showCloudStatus:@"● Invalid JSON file" isError:YES];
+        return;
+    }
+    [RZCloudSync.shared applyConfigAndRefreshUI:(NSDictionary *)parsed markRemote:NO];
+    [self refresh];
+    [self showCloudStatus:@"● Imported" isError:NO];
+}
+
+- (void)exportClicked:(id)sender {
+    NSSavePanel *panel = [NSSavePanel savePanel];
+    panel.nameFieldStringValue = [RZSetupSanitizedFilename(RZCurrentDeviceName()) stringByAppendingString:@" RectZones.json"];
+    panel.message = @"Export your RectZones settings to a JSON file";
+    if ([panel runModal] != NSModalResponseOK || !panel.URL) return;
+
+    NSString *baseName = [panel.URL.lastPathComponent stringByDeletingPathExtension];
+    NSDictionary *setup = RZSetupDictionary([RZStore.shared currentConfigDictionary],
+                                            baseName, RZCurrentDeviceName(),
+                                            MAX(1, (NSInteger)NSScreen.screens.count), NSDate.date);
+    NSData *data = [NSJSONSerialization dataWithJSONObject:setup options:NSJSONWritingPrettyPrinted error:nil];
+    BOOL ok = data && [data writeToURL:panel.URL atomically:YES];
+    [self showCloudStatus:(ok ? @"● Exported" : @"● Export failed") isError:!ok];
 }
 
 @end
@@ -3129,8 +5533,6 @@ static NSArray<NSArray<NSString *> *> *RZRightEdgeOptions(void) {
 @interface RZSettings () <NSWindowDelegate>
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) NSTabView *tabs;
-@property (nonatomic, strong) NSMutableArray<NSButton *> *triggerRadios;
-@property (nonatomic, strong) id keyMonitor;
 + (instancetype)shared;
 - (void)open;
 - (void)openToTab:(NSString *)tabID;
@@ -3148,11 +5550,10 @@ static NSArray<NSArray<NSString *> *> *RZRightEdgeOptions(void) {
 - (void)open {
     [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
     if (!self.window) [self build];
-    [self.tabs tabViewItemAtIndex:0].view = [RZEditor.shared viewRefreshed];
-    [self.tabs tabViewItemAtIndex:1].view = [RZDisplaysUI.shared viewRefreshed];
-    [self.tabs tabViewItemAtIndex:2].view = [RZSnappingUI.shared viewRefreshed];
-    [self.tabs tabViewItemAtIndex:4].view = [RZShortcutsUI.shared viewRefreshed];
-    [self refreshTriggerRadios];
+    [self.tabs tabViewItemAtIndex:0].view = [RZMonitorsUI.shared viewRefreshed];
+    [self.tabs tabViewItemAtIndex:1].view = [RZShortcutsUI.shared viewRefreshed];
+    [self.tabs tabViewItemAtIndex:2].view = [RZEditor.shared viewRefreshed];
+    [self.tabs tabViewItemAtIndex:3].view = [RZGeneralUI.shared viewRefreshed];
     [self.window center];
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
@@ -3160,19 +5561,27 @@ static NSArray<NSArray<NSString *> *> *RZRightEdgeOptions(void) {
 
 - (void)openToTab:(NSString *)tabID {
     [self open];
-    if (tabID.length) {
-        [self.tabs selectTabViewItemWithIdentifier:tabID];
+    if (!tabID.length) return;
+    if ([tabID isEqualToString:@"displays"] || [tabID isEqualToString:@"snapping"] || [tabID isEqualToString:@"monitors"]) {
+        [self.tabs selectTabViewItemWithIdentifier:@"monitors"];
+    } else if ([tabID isEqualToString:@"shortcuts"]) {
+        [self.tabs selectTabViewItemWithIdentifier:@"shortcuts"];
+    } else if ([tabID isEqualToString:@"templates"] || [tabID isEqualToString:@"trigger"] || [tabID isEqualToString:@"grids"]) {
+        [self.tabs selectTabViewItemWithIdentifier:@"grids"];
+    } else if ([tabID isEqualToString:@"general"] || [tabID isEqualToString:@"cloud"] || [tabID isEqualToString:@"icloud"] || [tabID isEqualToString:@"sync"]) {
+        [self.tabs selectTabViewItemWithIdentifier:@"general"];
     }
 }
 
 - (void)build {
-    NSView *editorView = [RZEditor.shared viewRefreshed];
-    NSView *displaysView = [RZDisplaysUI.shared viewRefreshed];
-    NSView *snappingView = [RZSnappingUI.shared viewRefreshed];
+    NSView *monitorsView = [RZMonitorsUI.shared viewRefreshed];
     NSView *shortcutView = [RZShortcutsUI.shared viewRefreshed];
+    NSView *editorView = [RZEditor.shared viewRefreshed];
+    NSView *generalView = [RZGeneralUI.shared viewRefreshed];
     NSSize es = editorView.frame.size;
-    CGFloat maxH = MAX(es.height, MAX(snappingView.frame.size.height, MAX(shortcutView.frame.size.height, displaysView.frame.size.height)));
-    NSRect frame = NSMakeRect(0, 0, es.width + 28, maxH + 74);
+    CGFloat maxW = MAX(es.width, MAX(monitorsView.frame.size.width, MAX(shortcutView.frame.size.width, generalView.frame.size.width)));
+    CGFloat maxH = MAX(es.height, MAX(monitorsView.frame.size.height, MAX(shortcutView.frame.size.height, generalView.frame.size.height)));
+    NSRect frame = NSMakeRect(0, 0, maxW + 28, maxH + 60);
     NSWindow *w = [[NSWindow alloc] initWithContentRect:frame
                                               styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
                                                 backing:NSBackingStoreBuffered
@@ -3181,128 +5590,38 @@ static NSArray<NSArray<NSString *> *> *RZRightEdgeOptions(void) {
     w.delegate = self;
     w.releasedWhenClosed = NO;
 
-    self.tabs = [[NSTabView alloc] initWithFrame:NSInsetRect(((NSView *)w.contentView).bounds, 10, 10)];
+    NSView *cv = w.contentView;
+
+    // Tabs
+    NSRect tabFrame = NSMakeRect(10, 10, cv.bounds.size.width - 20, cv.bounds.size.height - 20);
+    self.tabs = [[NSTabView alloc] initWithFrame:tabFrame];
     self.tabs.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
-    NSTabViewItem *t1 = [[NSTabViewItem alloc] initWithIdentifier:@"templates"];
-    t1.label = @"Template Editor";
-    t1.view = editorView;
+    NSTabViewItem *t1 = [[NSTabViewItem alloc] initWithIdentifier:@"monitors"];
+    t1.label = @"Monitors";
+    t1.view = monitorsView;
     [self.tabs addTabViewItem:t1];
 
-    NSTabViewItem *t2 = [[NSTabViewItem alloc] initWithIdentifier:@"displays"];
-    t2.label = @"Displays";
-    t2.view = displaysView;
+    NSTabViewItem *t2 = [[NSTabViewItem alloc] initWithIdentifier:@"shortcuts"];
+    t2.label = @"Shortcuts";
+    t2.view = shortcutView;
     [self.tabs addTabViewItem:t2];
 
-    NSTabViewItem *t3 = [[NSTabViewItem alloc] initWithIdentifier:@"snapping"];
-    t3.label = @"Snapping";
-    t3.view = snappingView;
+    NSTabViewItem *t3 = [[NSTabViewItem alloc] initWithIdentifier:@"grids"];
+    t3.label = @"Zone Grids";
+    t3.view = editorView;
     [self.tabs addTabViewItem:t3];
 
-    NSTabViewItem *t4 = [[NSTabViewItem alloc] initWithIdentifier:@"trigger"];
-    t4.label = @"Trigger Key";
-    t4.view = [self buildTriggerView];
+    NSTabViewItem *t4 = [[NSTabViewItem alloc] initWithIdentifier:@"general"];
+    t4.label = @"General";
+    t4.view = generalView;
     [self.tabs addTabViewItem:t4];
 
-    NSTabViewItem *t5 = [[NSTabViewItem alloc] initWithIdentifier:@"shortcuts"];
-    t5.label = @"Shortcuts";
-    t5.view = shortcutView;
-    [self.tabs addTabViewItem:t5];
+    [cv addSubview:self.tabs];
 
-    [w.contentView addSubview:self.tabs];
     self.window = w;
 }
 
-- (NSArray<NSString *> *)triggerKeys {
-    return @[@"cmd", @"alt", @"ctrl", @"fn", @"custom"];
-}
-
-- (NSView *)buildTriggerView {
-    const CGFloat width = 840;
-    const CGFloat contentW = 560;
-    const CGFloat left = round((width - contentW) / 2);
-
-    NSView *v = [[RZFlippedView alloc] initWithFrame:NSMakeRect(0, 0, width, 520)];
-    v.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    self.triggerRadios = [NSMutableArray array];
-    NSArray *titles = @[@"⌘ Command", @"⌥ Option", @"⌃ Control", @"🌐 fn (Globe)", @"Custom key"];
-    CGFloat y = 24;
-    for (NSUInteger i = 0; i < titles.count; i++) {
-        NSButton *r = [NSButton radioButtonWithTitle:titles[i] target:self action:@selector(triggerPicked:)];
-        r.frame = NSMakeRect(left, y, 250, 22);
-        r.tag = (NSInteger)i;
-        [v addSubview:r];
-        [self.triggerRadios addObject:r];
-        if (i == 4) {
-            NSButton *rec = [NSButton buttonWithTitle:@"Choose Key" target:self action:@selector(recordTriggerKey:)];
-            rec.bezelStyle = NSBezelStyleRounded;
-            rec.frame = NSMakeRect(left + 260, y - 2, 90, 26);
-            [v addSubview:rec];
-        }
-        y += 32;
-    }
-    NSTextField *note = [NSTextField wrappingLabelWithString:
-        @"Trigger key: zones appear while you drag a window holding this key. "
-        @"If you remap modifier keys in macOS settings, pick the modifier your key PRODUCES — "
-        @"e.g. if your 🌐 key emits ⌘, the correct choice is '⌘ Command'. "
-        @"Custom key: hold a non-modifier key (like F13) while dragging; "
-        @"letters/digits may type into the app while dragging, so function keys are recommended."];
-    note.frame = NSMakeRect(left, y + 16, contentW, 96);
-    note.font = [NSFont systemFontOfSize:11];
-    note.textColor = NSColor.secondaryLabelColor;
-    [v addSubview:note];
-    return v;
-}
-
-- (void)refreshTriggerRadios {
-    NSArray *keys = [self triggerKeys];
-    for (NSButton *r in self.triggerRadios) {
-        NSString *key = keys[(NSUInteger)r.tag];
-        if ([key isEqualToString:@"custom"]) {
-            r.title = RZStore.shared.customKey > 0
-                ? [NSString stringWithFormat:@"Custom key: %@", RZKeyName((int)RZStore.shared.customKey)]
-                : @"Custom key: —";
-        }
-        r.state = [RZStore.shared.trigger isEqualToString:key]
-                  ? NSControlStateValueOn : NSControlStateValueOff;
-    }
-}
-
-- (void)triggerPicked:(NSButton *)sender {
-    NSString *key = [self triggerKeys][(NSUInteger)sender.tag];
-    if ([key isEqualToString:@"custom"] && RZStore.shared.customKey <= 0) {
-        [self recordTriggerKey:sender]; // have them pick a key first
-        return;
-    }
-    RZStore.shared.trigger = key;
-    [RZStore.shared save];
-    [self refreshTriggerRadios];
-}
-
-- (void)recordTriggerKey:(NSButton *)sender {
-    sender.title = @"press a key…";
-    if (self.keyMonitor) [NSEvent removeMonitor:self.keyMonitor];
-    __weak typeof(self) ws = self;
-    self.keyMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown
-                                                            handler:^NSEvent *(NSEvent *e) {
-        [ws captureTriggerKey:e button:sender];
-        return nil;
-    }];
-}
-
-- (void)captureTriggerKey:(NSEvent *)e button:(NSButton *)b {
-    if (self.keyMonitor) { [NSEvent removeMonitor:self.keyMonitor]; self.keyMonitor = nil; }
-    b.title = @"Choose Key";
-    if (e.keyCode != 53) { // ⎋ = cancel
-        RZStore.shared.customKey = e.keyCode;
-        RZStore.shared.trigger = @"custom";
-        [RZStore.shared save];
-    }
-    [self refreshTriggerRadios];
-}
-
-// Ending editing commits whatever is typed in the gap field (its cell sends the action
-// on end editing); the window is the natural boundary for "I am done with this value".
 - (void)windowDidResignKey:(NSNotification *)notification {
     [notification.object makeFirstResponder:nil];
 }
@@ -3310,7 +5629,8 @@ static NSArray<NSArray<NSString *> *> *RZRightEdgeOptions(void) {
 - (void)windowWillClose:(NSNotification *)notification {
     [notification.object makeFirstResponder:nil];
     [RZShortcutsUI.shared cancelRecording];
-    if (self.keyMonitor) { [NSEvent removeMonitor:self.keyMonitor]; self.keyMonitor = nil; }
+    [RZEditor.shared cancelRecording];
+    if (NSColorPanel.sharedColorPanelExists) [NSColorPanel.sharedColorPanel orderOut:nil];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
 }
 
@@ -3435,12 +5755,28 @@ static NSImage *RZMenuBarImage(BOOL trusted) {
                                              selector:@selector(screenParametersChanged:)
                                                  name:NSApplicationDidChangeScreenParametersNotification
                                                object:nil];
+
+    [RZCloudSync.shared pullIfNewerOnLaunchWithCompletion:^(BOOL updated) {
+        if (updated) [RZGeneralUI.shared refresh];
+    }];
+}
+
+- (void)applicationDidBecomeActive:(NSNotification *)notification {
+    static CFAbsoluteTime lastCheck = 0;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - lastCheck < 5.0) return;
+    lastCheck = now;
+    [RZCloudSync.shared pullIfNewerOnLaunchWithCompletion:^(BOOL updated) {
+        if (updated) [RZGeneralUI.shared refresh];
+    }];
 }
 
 - (void)screenParametersChanged:(NSNotification *)notification {
+    RZInvalidateDisplayIDCache();
+    [RZStore.shared invalidateCaches];
     [self rebuildMenu];
     [RZOverlay.shared hide];
-    [RZDisplaysUI.shared refresh];
+    [RZMonitorsUI.shared refresh];
 }
 
 - (void)setMenuBarTrusted:(BOOL)trusted {
@@ -3471,15 +5807,22 @@ static NSImage *RZMenuBarImage(BOOL trusted) {
         for (NSUInteger i = 0; i < screens.count; i++) {
             NSScreen *s = screens[i];
             NSString *dName = RZDisplayNameForScreen(s, i);
-            RZTemplate *activeT = [RZStore.shared activeForScreen:s];
             NSString *orient = RZFrameIsPortrait(s.frame) ? @"Portrait" : @"Landscape";
-            NSString *title = [NSString stringWithFormat:@"  %@ (%@): %@", dName, orient, activeT.name];
-            NSMenuItem *dItem = [[NSMenuItem alloc] initWithTitle:title action:@selector(openDisplaysTab) keyEquivalent:@""];
+            NSString *title = [NSString stringWithFormat:@"  %@ (%@)", dName, orient];
+            NSMenuItem *dItem = [[NSMenuItem alloc] initWithTitle:title action:@selector(displayMenuItemClicked:) keyEquivalent:@""];
             dItem.target = self;
+            dItem.representedObject = RZDisplayIDForScreen(s);
             [menu addItem:dItem];
         }
         [menu addItem:NSMenuItem.separatorItem];
     }
+
+    NSMenuItem *launchItem = [[NSMenuItem alloc] initWithTitle:@"Start on Startup (Launch at Login)"
+                                                        action:@selector(toggleLaunchAtLogin:)
+                                                 keyEquivalent:@""];
+    launchItem.target = self;
+    launchItem.state = [RZLaunchAtLogin isEnabled] ? NSControlStateValueOn : NSControlStateValueOff;
+    [menu addItem:launchItem];
 
     NSMenuItem *settings = [[NSMenuItem alloc] initWithTitle:@"Settings…"
                                                       action:@selector(openSettings) keyEquivalent:@","];
@@ -3492,16 +5835,34 @@ static NSImage *RZMenuBarImage(BOOL trusted) {
     self.statusItem.menu = menu;
 }
 
+- (void)toggleLaunchAtLogin:(NSMenuItem *)sender {
+    BOOL wantOn = !(sender.state == NSControlStateValueOn);
+    NSError *error = nil;
+    BOOL ok = [RZLaunchAtLogin setEnabled:wantOn error:&error];
+    if (ok) {
+        sender.state = wantOn ? NSControlStateValueOn : NSControlStateValueOff;
+        [RZGeneralUI.shared refresh];
+    } else {
+        RZLog(@"Failed to toggle launch at login: %@", error);
+        if (error) {
+            NSAlert *alert = [NSAlert new];
+            alert.messageText = @"Could not update Login Items";
+            alert.informativeText = error.localizedDescription ?: @"An error occurred while updating startup settings.";
+            [alert runModal];
+        }
+    }
+}
+
 - (void)openSettings {
     [RZSettings.shared open];
 }
 
-- (void)openDisplaysTab {
-    [RZSettings.shared openToTab:@"displays"];
-}
-
-- (void)openSnappingTab {
-    [RZSettings.shared openToTab:@"snapping"];
+- (void)displayMenuItemClicked:(NSMenuItem *)sender {
+    NSString *dispID = sender.representedObject;
+    [RZSettings.shared openToTab:@"monitors"];
+    if (dispID.length) {
+        [RZMonitorsUI.shared selectDisplayID:dispID];
+    }
 }
 
 - (void)openAXSettings {
@@ -3651,11 +6012,13 @@ int main(int argc, const char *argv[]) {
         RZSnapWrite(edgeV, [out stringByAppendingPathComponent:@"shot-edge.png"]);
 
         NSArray *panels = @[
-            @[[RZEditor.shared viewRefreshed], @"shot-editor.png"],
-            @[[RZDisplaysUI.shared viewRefreshed], @"shot-displays.png"],
-            @[[RZSnappingUI.shared viewRefreshed], @"shot-snapping.png"],
+            @[[RZMonitorsUI.shared viewRefreshed], @"shot-monitors.png"],
+            @[[RZMonitorsUI.shared viewRefreshed], @"shot-displays.png"],
+            @[[RZMonitorsUI.shared viewRefreshed], @"shot-snapping.png"],
             @[[RZShortcutsUI.shared viewRefreshed], @"shot-shortcuts.png"],
-            @[[RZSettings.shared buildTriggerView], @"shot-trigger.png"],
+            @[[RZEditor.shared viewRefreshed], @"shot-grids.png"],
+            @[[RZEditor.shared viewRefreshed], @"shot-editor.png"],
+            @[[RZGeneralUI.shared viewRefreshed], @"shot-general.png"],
         ];
         for (NSArray *pair in panels) {
             NSView *v = pair[0];

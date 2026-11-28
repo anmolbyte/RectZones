@@ -148,12 +148,45 @@ NSDictionary *RZConfigDictionary(NSArray<RZTemplate *> *templates,
                                  NSDictionary *shortcuts,
                                  NSDictionary *snapping);
 
+// Cloud/Setup export helpers: wraps RZConfigDictionary with benign metadata
+// (name, device, screen count, savedAt) that older decoders safely ignore.
+NSString *RZSetupSanitizedFilename(NSString *name);
+NSDictionary *RZSetupDictionary(NSDictionary *baseConfig,
+                                NSString *name,
+                                NSString *deviceName,
+                                NSInteger screenCount,
+                                NSDate *savedAt);
+NSDictionary *RZSetupMetadataFromConfig(NSDictionary *cfg);
+
 #pragma mark - Snapping
 
 // Defaults: portrait top/bottom snap to halves, landscape top to maximize,
 // landscape bottom to thirds, corners to quarters.
 NSDictionary *RZDefaultSnappingConfig(void);
 NSMutableDictionary *RZSnappingConfigFromConfig(NSDictionary *cfg);
+BOOL RZIsDisabledAction(NSString *action);
+NSString *RZSanitizePreviewStyle(id raw);
+NSString *RZSanitizePreviewColor(id raw);
+
+// Sanitizes a normalized zone dictionary {x, y, w, h} in [0..1] (min size 5%).
+NSMutableDictionary *RZSanitizeCustomRect(id raw);
+
+// Sanitizes a custom edge snap points array into mutable dictionaries.
+NSMutableArray<NSMutableDictionary *> *RZSanitizeEdgePoints(id raw);
+
+// Resolves a zone dictionary from an action string (or customRect when action == @"custom").
+NSMutableDictionary *RZZoneForCustomOrAction(NSString *action, NSDictionary *customRect);
+
+// Builds editable edge snap points matching the 5 default Horizontal Thirds bands on edge.
+NSMutableArray<NSMutableDictionary *> *RZDefaultThirdsEdgePointsForEdge(NSString *edge);
+
+// Returns effective visual/editable trigger bars for an edge (explicit edgePoints if any,
+// otherwise the 5 Horizontal Thirds bands when edge=="bottom" && action=="thirds",
+// or a single 0..1 bar representing the edge's single action).
+NSArray<NSMutableDictionary *> *RZEffectiveEdgeBarsForEdge(NSString *edge,
+                                                           BOOL isPortrait,
+                                                           NSDictionary *snapConfig,
+                                                           NSArray *templateZones);
 
 // Finds the zone in a template that covers or is closest to normalized ratio (rx, ry).
 NSMutableDictionary *RZTemplateZoneAtRatio(NSArray *zones, double rx, double ry);
@@ -182,6 +215,15 @@ NSDictionary *RZSnapZoneForPointer(NSPoint ns,
                                    BOOL isPortrait,
                                    NSDictionary *snapConfig,
                                    NSArray *templateZones);
+
+// Computes the restored CG frame when unsnapping a dragged window so the cursor
+// remains at the same proportional horizontal position (grabRatioX) and vertical
+// title-bar offset (grabOffsetY), clamped vertically so top >= minTopY.
+CGRect RZUnsnapRestoredFrame(CGSize restoredSize,
+                             CGPoint cursor,
+                             double grabRatioX,
+                             double grabOffsetY,
+                             double minTopY);
 
 #pragma mark - Diagnostics
 

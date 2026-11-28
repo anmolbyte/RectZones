@@ -239,6 +239,65 @@ NSDictionary *RZConfigDictionary(NSArray<RZTemplate *> *templates,
     return out;
 }
 
+NSString *RZSetupSanitizedFilename(NSString *name) {
+    NSString *trimmed = [name stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!trimmed.length) return @"Untitled Setup";
+    NSMutableString *clean = [NSMutableString stringWithCapacity:trimmed.length];
+    NSCharacterSet *bad = [NSCharacterSet characterSetWithCharactersInString:@"/:\\"];
+    for (NSUInteger i = 0; i < trimmed.length; i++) {
+        unichar ch = [trimmed characterAtIndex:i];
+        if ([bad characterIsMember:ch] || ch < 32) {
+            [clean appendString:@"-"];
+        } else {
+            [clean appendFormat:@"%C", ch];
+        }
+    }
+    NSCharacterSet *lead = [NSCharacterSet characterSetWithCharactersInString:@".- \t"];
+    while (clean.length > 0 && [lead characterIsMember:[clean characterAtIndex:0]]) {
+        [clean deleteCharactersInRange:NSMakeRange(0, 1)];
+    }
+    if (!clean.length) return @"Untitled Setup";
+    if (clean.length > 64) return [clean substringToIndex:64];
+    return clean;
+}
+
+NSDictionary *RZSetupDictionary(NSDictionary *baseConfig,
+                                NSString *name,
+                                NSString *deviceName,
+                                NSInteger screenCount,
+                                NSDate *savedAt) {
+    NSMutableDictionary *out = [baseConfig isKindOfClass:NSDictionary.class]
+        ? [baseConfig mutableCopy] : [NSMutableDictionary dictionary];
+    out[@"meta"] = @{
+        @"version": @1,
+        @"name": RZSetupSanitizedFilename(name),
+        @"device": deviceName.length ? deviceName : @"Mac",
+        @"screens": @(MAX(1, screenCount)),
+        @"savedAt": RZLogTimestamp(savedAt ?: NSDate.date)
+    };
+    return out;
+}
+
+NSDictionary *RZSetupMetadataFromConfig(NSDictionary *cfg) {
+    NSDictionary *meta = RZConfigValue(cfg, @"meta", NSDictionary.class);
+    NSString *name = [meta[@"name"] isKindOfClass:NSString.class] && [meta[@"name"] length]
+        ? meta[@"name"] : @"Setup";
+    NSString *device = [meta[@"device"] isKindOfClass:NSString.class] && [meta[@"device"] length]
+        ? meta[@"device"] : @"Mac";
+    NSInteger screens = [meta[@"screens"] isKindOfClass:NSNumber.class]
+        ? MAX(1, [meta[@"screens"] integerValue]) : 1;
+    NSString *savedAt = [meta[@"savedAt"] isKindOfClass:NSString.class]
+        ? meta[@"savedAt"] : @"";
+    NSArray *tmpls = RZTemplatesFromConfig(cfg);
+    return @{
+        @"name": name,
+        @"device": device,
+        @"screens": @(screens),
+        @"savedAt": savedAt,
+        @"templatesCount": @(tmpls.count)
+    };
+}
+
 #pragma mark - Snapping
 
 NSDictionary *RZDefaultSnappingConfig(void) {
@@ -262,8 +321,208 @@ NSDictionary *RZDefaultSnappingConfig(void) {
         @"landscapeBR": @"quarters",
 
         @"cornerCustomWidth": @50,
-        @"cornerCustomHeight": @50
+        @"cornerCustomHeight": @50,
+        @"snapDelayMs": @0,
+        @"restoreOnUnsnap": @YES,
+        @"previewStyle": @"translucent",
+        @"previewColor": @"accent"
     };
+}
+
+NSString *RZSanitizePreviewStyle(id raw) {
+    if (![raw isKindOfClass:NSString.class]) return @"translucent";
+    NSString *s = [(NSString *)raw lowercaseString];
+    if ([s isEqualToString:@"translucent"] || [s isEqualToString:@"subtle"] || [s isEqualToString:@"outline"]) {
+        return s;
+    }
+    return @"translucent";
+}
+
+NSString *RZSanitizePreviewColor(id raw) {
+    if (![raw isKindOfClass:NSString.class]) return @"accent";
+    NSString *s = [[(NSString *)raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] uppercaseString];
+    if ([s isEqualToString:@"ACCENT"]) return @"accent";
+    if (s.length == 7 && [s hasPrefix:@"#"]) {
+        for (NSUInteger i = 1; i < 7; i++) {
+            unichar c = [s characterAtIndex:i];
+            BOOL hex = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F');
+            if (!hex) return @"accent";
+        }
+        return s;
+    }
+    return @"accent";
+}
+
+NSMutableDictionary *RZSanitizeCustomRect(id raw) {
+    if (![raw isKindOfClass:NSDictionary.class]) return nil;
+    NSDictionary *d = raw;
+    if (![d[@"x"] isKindOfClass:NSNumber.class] || ![d[@"y"] isKindOfClass:NSNumber.class] ||
+        ![d[@"w"] isKindOfClass:NSNumber.class] || ![d[@"h"] isKindOfClass:NSNumber.class]) {
+        return nil;
+    }
+    double w = fmin(fmax([d[@"w"] doubleValue], 0.05), 1.0);
+    double h = fmin(fmax([d[@"h"] doubleValue], 0.05), 1.0);
+    double x = fmin(fmax([d[@"x"] doubleValue], 0.0), 1.0 - w);
+    double y = fmin(fmax([d[@"y"] doubleValue], 0.0), 1.0 - h);
+    return RZZone(x, y, w, h);
+}
+
+static NSMutableDictionary *RZSanitizeCustomRectsMap(id raw) {
+    if (![raw isKindOfClass:NSDictionary.class]) return nil;
+    NSMutableDictionary *out = [NSMutableDictionary dictionary];
+    NSDictionary *d = raw;
+    for (id key in d) {
+        if (![key isKindOfClass:NSString.class] || ![(NSString *)key length]) continue;
+        NSMutableDictionary *r = RZSanitizeCustomRect(d[key]);
+        if (r) out[key] = r;
+    }
+    return out;
+}
+
+NSMutableDictionary *RZZoneForCustomOrAction(NSString *action, NSDictionary *customRect) {
+    if (RZIsDisabledAction(action)) return nil;
+    if ([action isEqualToString:@"custom"]) {
+        NSMutableDictionary *san = RZSanitizeCustomRect(customRect);
+        return san ?: RZZone(0, 0, 0.5, 0.5);
+    }
+    if ([action isEqualToString:@"maximize"])       return RZZone(0, 0, 1, 1);
+    if ([action isEqualToString:@"leftHalf"])       return RZZone(0, 0, 0.5, 1);
+    if ([action isEqualToString:@"rightHalf"])      return RZZone(0.5, 0, 0.5, 1);
+    if ([action isEqualToString:@"topHalf"])        return RZZone(0, 0, 1, 0.5);
+    if ([action isEqualToString:@"bottomHalf"])     return RZZone(0, 0.5, 1, 0.5);
+    if ([action isEqualToString:@"leftThird"])      return RZZone(0, 0, 1.0 / 3.0, 1);
+    if ([action isEqualToString:@"centerThird"])    return RZZone(1.0 / 3.0, 0, 1.0 / 3.0, 1);
+    if ([action isEqualToString:@"rightThird"])     return RZZone(2.0 / 3.0, 0, 1.0 / 3.0, 1);
+    if ([action isEqualToString:@"leftTwoThirds"])  return RZZone(0, 0, 2.0 / 3.0, 1);
+    if ([action isEqualToString:@"rightTwoThirds"]) return RZZone(1.0 / 3.0, 0, 2.0 / 3.0, 1);
+    if ([action isEqualToString:@"topThird"])       return RZZone(0, 0, 1, 1.0 / 3.0);
+    if ([action isEqualToString:@"topTwoThirds"])   return RZZone(0, 0, 1, 2.0 / 3.0);
+    if ([action isEqualToString:@"bottomThird"])    return RZZone(0, 2.0 / 3.0, 1, 1.0 / 3.0);
+    if ([action isEqualToString:@"bottomTwoThirds"])return RZZone(0, 1.0 / 3.0, 1, 2.0 / 3.0);
+    if ([action isEqualToString:@"tlQuarter"])      return RZZone(0, 0, 0.5, 0.5);
+    if ([action isEqualToString:@"trQuarter"])      return RZZone(0.5, 0, 0.5, 0.5);
+    if ([action isEqualToString:@"blQuarter"])      return RZZone(0, 0.5, 0.5, 0.5);
+    if ([action isEqualToString:@"brQuarter"])      return RZZone(0.5, 0.5, 0.5, 0.5);
+    return nil;
+}
+
+NSMutableArray<NSMutableDictionary *> *RZSanitizeEdgePoints(id raw) {
+    NSMutableArray<NSMutableDictionary *> *out = [NSMutableArray array];
+    if (![raw isKindOfClass:NSArray.class]) return out;
+    NSUInteger idx = 0;
+    for (id item in (NSArray *)raw) {
+        idx++;
+        if (![item isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *d = item;
+        NSString *edge = [d[@"edge"] isKindOfClass:NSString.class] ? d[@"edge"] : nil;
+        if (!edge || !([edge isEqualToString:@"top"] || [edge isEqualToString:@"bottom"] ||
+                       [edge isEqualToString:@"left"] || [edge isEqualToString:@"right"])) {
+            continue;
+        }
+        if (![d[@"start"] isKindOfClass:NSNumber.class] || ![d[@"end"] isKindOfClass:NSNumber.class]) {
+            continue;
+        }
+        double s = fmin(fmax([d[@"start"] doubleValue], 0.0), 1.0);
+        double e = fmin(fmax([d[@"end"] doubleValue], 0.0), 1.0);
+        if (e < s) { double tmp = s; s = e; e = tmp; }
+        if (e - s < 0.02) {
+            e = fmin(1.0, s + 0.02);
+            s = fmax(0.0, e - 0.02);
+        }
+        NSString *pid = ([d[@"id"] isKindOfClass:NSString.class] && [d[@"id"] length] > 0)
+            ? d[@"id"] : [NSString stringWithFormat:@"ep%lu", (unsigned long)idx];
+        NSString *action = ([d[@"action"] isKindOfClass:NSString.class] && [d[@"action"] length] > 0)
+            ? d[@"action"] : @"custom";
+        NSMutableDictionary *rect = RZSanitizeCustomRect(d[@"rect"])
+            ?: RZZoneForCustomOrAction(action, nil)
+            ?: RZZone(0, 0, 0.5, 1.0);
+
+        NSMutableDictionary *clean = [@{
+            @"id": pid,
+            @"edge": edge,
+            @"start": @(s),
+            @"end": @(e),
+            @"action": action,
+            @"rect": rect
+        } mutableCopy];
+        [out addObject:clean];
+    }
+    return out;
+}
+
+NSMutableArray<NSMutableDictionary *> *RZDefaultThirdsEdgePointsForEdge(NSString *edge) {
+    NSString *e = ([edge isEqualToString:@"top"] || [edge isEqualToString:@"bottom"]) ? edge : @"bottom";
+    return [@[
+        [@{@"id": [e stringByAppendingString:@"-1"], @"edge": e, @"start": @0.00, @"end": @0.20,
+           @"action": @"leftThird", @"rect": RZZone(0, 0, 1.0 / 3.0, 1.0)} mutableCopy],
+        [@{@"id": [e stringByAppendingString:@"-2"], @"edge": e, @"start": @0.20, @"end": @0.40,
+           @"action": @"leftTwoThirds", @"rect": RZZone(0, 0, 2.0 / 3.0, 1.0)} mutableCopy],
+        [@{@"id": [e stringByAppendingString:@"-3"], @"edge": e, @"start": @0.40, @"end": @0.60,
+           @"action": @"centerThird", @"rect": RZZone(1.0 / 3.0, 0, 1.0 / 3.0, 1.0)} mutableCopy],
+        [@{@"id": [e stringByAppendingString:@"-4"], @"edge": e, @"start": @0.60, @"end": @0.80,
+           @"action": @"rightTwoThirds", @"rect": RZZone(1.0 / 3.0, 0, 2.0 / 3.0, 1.0)} mutableCopy],
+        [@{@"id": [e stringByAppendingString:@"-5"], @"edge": e, @"start": @0.80, @"end": @1.00,
+           @"action": @"rightThird", @"rect": RZZone(2.0 / 3.0, 0, 1.0 / 3.0, 1.0)} mutableCopy],
+    ] mutableCopy];
+}
+
+NSArray<NSMutableDictionary *> *RZEffectiveEdgeBarsForEdge(NSString *edge,
+                                                           BOOL isPortrait,
+                                                           NSDictionary *snapConfig,
+                                                           NSArray *templateZones) {
+    if (!([edge isEqualToString:@"top"] || [edge isEqualToString:@"bottom"] ||
+          [edge isEqualToString:@"left"] || [edge isEqualToString:@"right"])) {
+        return @[];
+    }
+    NSDictionary *sc = snapConfig ?: RZDefaultSnappingConfig();
+    if ([sc[@"edgePoints"] isKindOfClass:NSArray.class]) {
+        NSMutableArray *explicit = [NSMutableArray array];
+        for (id item in (NSArray *)sc[@"edgePoints"]) {
+            if ([item isKindOfClass:NSDictionary.class] && [item[@"edge"] isEqualToString:edge]) {
+                NSMutableDictionary *d = [item mutableCopy];
+                d[@"synthetic"] = @NO;
+                [explicit addObject:d];
+            }
+        }
+        if (explicit.count > 0) {
+            [explicit sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+                double sa = [a[@"start"] doubleValue], sb = [b[@"start"] doubleValue];
+                if (sa < sb) return NSOrderedAscending;
+                if (sa > sb) return NSOrderedDescending;
+                return NSOrderedSame;
+            }];
+            return explicit;
+        }
+    }
+
+    NSString *pfx = isPortrait ? @"portrait" : @"landscape";
+    NSString *cap = [edge capitalizedString];
+    NSString *action = sc[edge] ?: sc[[pfx stringByAppendingString:cap]];
+    if (!action.length) {
+        if ([edge isEqualToString:@"top"])         action = isPortrait ? @"topHalf" : @"maximize";
+        else if ([edge isEqualToString:@"bottom"]) action = isPortrait ? @"bottomHalf" : @"thirds";
+        else                                      action = [edge stringByAppendingString:@"Half"];
+    }
+
+    if (([edge isEqualToString:@"bottom"] || [edge isEqualToString:@"top"]) && [action isEqualToString:@"thirds"]) {
+        NSMutableArray *thirds = RZDefaultThirdsEdgePointsForEdge(edge);
+        for (NSMutableDictionary *d in thirds) d[@"synthetic"] = @YES;
+        return thirds;
+    }
+
+    NSMutableDictionary *rect = RZZoneForArea(edge, isPortrait, sc, templateZones, 0.5)
+        ?: RZZone(0, 0, 0.5, 1.0);
+    return @[
+        [@{
+            @"id": [edge stringByAppendingString:@"-single"],
+            @"edge": edge,
+            @"start": @0.0,
+            @"end": @1.0,
+            @"action": action,
+            @"rect": rect,
+            @"synthetic": @YES
+        } mutableCopy]
+    ];
 }
 
 NSMutableDictionary *RZSnappingConfigFromConfig(NSDictionary *cfg) {
@@ -303,6 +562,30 @@ NSMutableDictionary *RZSnappingConfigFromConfig(NSDictionary *cfg) {
                 if (val >= 10 && val <= 90) out[key] = @(val);
             }
         }
+        id delayVal = raw[@"snapDelayMs"];
+        if ([delayVal isKindOfClass:NSNumber.class]) {
+            NSInteger val = [(NSNumber *)delayVal integerValue];
+            if (val >= 0 && val <= 1000) out[@"snapDelayMs"] = @(val);
+        }
+        id rou = raw[@"restoreOnUnsnap"];
+        if ([rou isKindOfClass:NSNumber.class]) {
+            out[@"restoreOnUnsnap"] = @([(NSNumber *)rou boolValue]);
+        }
+        if (raw[@"previewStyle"]) {
+            out[@"previewStyle"] = RZSanitizePreviewStyle(raw[@"previewStyle"]);
+        }
+        if (raw[@"previewColor"]) {
+            out[@"previewColor"] = RZSanitizePreviewColor(raw[@"previewColor"]);
+        }
+        for (NSString *k in @[@"landscapeCustomRects", @"portraitCustomRects"]) {
+            NSMutableDictionary *cr = RZSanitizeCustomRectsMap(raw[k]);
+            if (cr.count > 0) out[k] = cr;
+        }
+        for (NSString *k in @[@"landscapeEdgePoints", @"portraitEdgePoints"]) {
+            if ([raw[k] isKindOfClass:NSArray.class]) {
+                out[k] = RZSanitizeEdgePoints(raw[k]);
+            }
+        }
         NSDictionary *rawDisplays = RZConfigValue(raw, @"displays", NSDictionary.class);
         if (rawDisplays) {
             NSMutableDictionary *validDisplays = [NSMutableDictionary dictionary];
@@ -323,6 +606,16 @@ NSMutableDictionary *RZSnappingConfigFromConfig(NSDictionary *cfg) {
                         NSInteger val = [(NSNumber *)v integerValue];
                         if (val >= 10 && val <= 90) clean[k] = @(val);
                     }
+                }
+                id dDelay = dCfg[@"snapDelayMs"];
+                if ([dDelay isKindOfClass:NSNumber.class]) {
+                    NSInteger val = [(NSNumber *)dDelay integerValue];
+                    if (val >= 0 && val <= 1000) clean[@"snapDelayMs"] = @(val);
+                }
+                NSMutableDictionary *dCR = RZSanitizeCustomRectsMap(dCfg[@"customRects"]);
+                if (dCR.count > 0) clean[@"customRects"] = dCR;
+                if ([dCfg[@"edgePoints"] isKindOfClass:NSArray.class]) {
+                    clean[@"edgePoints"] = RZSanitizeEdgePoints(dCfg[@"edgePoints"]);
                 }
                 if (clean.count > 0) {
                     validDisplays[dID] = clean;
@@ -353,7 +646,15 @@ NSMutableDictionary *RZSnappingConfigForDisplay(NSString *displayID,
     eff[@"br"]     = base[[pfx stringByAppendingString:@"BR"]]     ?: @"quarters";
     eff[@"cornerCustomWidth"]  = base[@"cornerCustomWidth"]  ?: @50;
     eff[@"cornerCustomHeight"] = base[@"cornerCustomHeight"] ?: @50;
+    eff[@"snapDelayMs"]        = base[@"snapDelayMs"]        ?: @0;
+    eff[@"restoreOnUnsnap"]    = base[@"restoreOnUnsnap"]    ?: @YES;
     eff[@"isCustom"] = @NO;
+
+    NSMutableDictionary *effCR = RZSanitizeCustomRectsMap(base[[pfx stringByAppendingString:@"CustomRects"]])
+        ?: [NSMutableDictionary dictionary];
+    NSMutableArray *effEP = [base[[pfx stringByAppendingString:@"EdgePoints"]] isKindOfClass:NSArray.class]
+        ? RZSanitizeEdgePoints(base[[pfx stringByAppendingString:@"EdgePoints"]])
+        : nil;
 
     if (displayID.length) {
         NSDictionary *displays = base[@"displays"];
@@ -366,9 +667,18 @@ NSMutableDictionary *RZSnappingConfigForDisplay(NSString *displayID,
                 }
                 if (dCfg[@"cornerCustomWidth"])  eff[@"cornerCustomWidth"] = dCfg[@"cornerCustomWidth"];
                 if (dCfg[@"cornerCustomHeight"]) eff[@"cornerCustomHeight"] = dCfg[@"cornerCustomHeight"];
+                if (dCfg[@"snapDelayMs"])        eff[@"snapDelayMs"] = dCfg[@"snapDelayMs"];
+                NSMutableDictionary *dCR = RZSanitizeCustomRectsMap(dCfg[@"customRects"]);
+                if (dCR) [effCR addEntriesFromDictionary:dCR];
+                if ([dCfg[@"edgePoints"] isKindOfClass:NSArray.class]) {
+                    effEP = RZSanitizeEdgePoints(dCfg[@"edgePoints"]);
+                }
             }
         }
     }
+
+    if (effCR.count > 0) eff[@"customRects"] = effCR;
+    if (effEP)           eff[@"edgePoints"]  = effEP;
 
     // Mirror to orientation keys so legacy callers/helpers find them seamlessly
     eff[[pfx stringByAppendingString:@"Top"]]    = eff[@"top"];
@@ -410,6 +720,33 @@ NSMutableDictionary *RZTemplateZoneAtRatio(NSArray *zones, double rx, double ry)
     return best ? [best mutableCopy] : nil;
 }
 
+BOOL RZIsDisabledAction(NSString *action) {
+    if (!action) return NO;
+    return [action isEqualToString:@"none"] ||
+           [action isEqualToString:@"disabled"] ||
+           [action isEqualToString:@"-"] ||
+           [action isEqualToString:@"null"];
+}
+
+static NSMutableDictionary *RZCustomZoneForArea(NSString *area,
+                                                NSDictionary *sc,
+                                                double customW,
+                                                double customH) {
+    NSDictionary *crMap = [sc[@"customRects"] isKindOfClass:NSDictionary.class] ? sc[@"customRects"] : nil;
+    NSMutableDictionary *explicit = crMap ? RZSanitizeCustomRect(crMap[area]) : nil;
+    if (explicit) return explicit;
+
+    if ([area isEqualToString:@"tl"])     return RZZone(0, 0, customW, customH);
+    if ([area isEqualToString:@"tr"])     return RZZone(1.0 - customW, 0, customW, customH);
+    if ([area isEqualToString:@"bl"])     return RZZone(0, 1.0 - customH, customW, customH);
+    if ([area isEqualToString:@"br"])     return RZZone(1.0 - customW, 1.0 - customH, customW, customH);
+    if ([area isEqualToString:@"left"])   return RZZone(0, 0, customW, 1.0);
+    if ([area isEqualToString:@"right"])  return RZZone(1.0 - customW, 0, customW, 1.0);
+    if ([area isEqualToString:@"top"])    return RZZone(0, 0, 1.0, customH);
+    if ([area isEqualToString:@"bottom"]) return RZZone(0, 1.0 - customH, 1.0, customH);
+    return RZZone(0, 0, 0.5, 0.5);
+}
+
 NSMutableDictionary *RZZoneForArea(NSString *area,
                                    BOOL isPortrait,
                                    NSDictionary *snapConfig,
@@ -426,21 +763,21 @@ NSMutableDictionary *RZZoneForArea(NSString *area,
     if ([area isEqualToString:@"top"]) {
         NSString *action = sc[@"top"] ?: (isPortrait ? (sc[@"portraitTop"] ?: @"topHalf")
                                                      : (sc[@"landscapeTop"] ?: @"maximize"));
-        if ([action isEqualToString:@"topHalf"])       return RZZone(0, 0, 1, 0.5);
-        if ([action isEqualToString:@"maximize"])      return RZZone(0, 0, 1, 1);
-        if ([action isEqualToString:@"topThird"])      return RZZone(0, 0, 1, 1.0 / 3.0);
-        if ([action isEqualToString:@"topTwoThirds"])  return RZZone(0, 0, 1, 2.0 / 3.0);
-        if ([action isEqualToString:@"template"])      return RZTemplateZoneAtRatio(templateZones, 0.5, 0.0);
-        return isPortrait ? RZZone(0, 0, 1, 0.5) : RZZone(0, 0, 1, 1);
+        if (RZIsDisabledAction(action))           return nil;
+        if ([action isEqualToString:@"custom"])   return RZCustomZoneForArea(area, sc, customW, customH);
+        if ([action isEqualToString:@"template"]) return RZTemplateZoneAtRatio(templateZones, 0.5, 0.0);
+        NSMutableDictionary *z = RZZoneForCustomOrAction(action, nil);
+        return z ?: (isPortrait ? RZZone(0, 0, 1, 0.5) : RZZone(0, 0, 1, 1));
     }
 
     if ([area isEqualToString:@"bottom"]) {
         NSString *action = sc[@"bottom"] ?: (isPortrait ? (sc[@"portraitBottom"] ?: @"bottomHalf")
                                                         : (sc[@"landscapeBottom"] ?: @"thirds"));
-        if ([action isEqualToString:@"bottomHalf"])      return RZZone(0, 0.5, 1, 0.5);
-        if ([action isEqualToString:@"bottomThird"])     return RZZone(0, 2.0 / 3.0, 1, 1.0 / 3.0);
-        if ([action isEqualToString:@"bottomTwoThirds"]) return RZZone(0, 1.0 / 3.0, 1, 2.0 / 3.0);
-        if ([action isEqualToString:@"template"])        return RZTemplateZoneAtRatio(templateZones, 0.5, 1.0);
+        if (RZIsDisabledAction(action))           return nil;
+        if ([action isEqualToString:@"custom"])   return RZCustomZoneForArea(area, sc, customW, customH);
+        if ([action isEqualToString:@"template"]) return RZTemplateZoneAtRatio(templateZones, 0.5, 1.0);
+        NSMutableDictionary *z = RZZoneForCustomOrAction(action, nil);
+        if (z) return z;
         if ([action isEqualToString:@"thirds"] || (!isPortrait && ![action isEqualToString:@"bottomHalf"])) {
             double rx = pointerRatioX;
             if (rx < 0.20)       return RZZone(0, 0, 1.0 / 3, 1);
@@ -455,15 +792,19 @@ NSMutableDictionary *RZZoneForArea(NSString *area,
     if ([area isEqualToString:@"left"]) {
         NSString *action = sc[@"left"] ?: (isPortrait ? (sc[@"portraitLeft"] ?: @"leftHalf")
                                                       : (sc[@"landscapeLeft"] ?: @"leftHalf"));
+        if (RZIsDisabledAction(action))           return nil;
+        if ([action isEqualToString:@"custom"])   return RZCustomZoneForArea(area, sc, customW, customH);
         if ([action isEqualToString:@"template"]) return RZTemplateZoneAtRatio(templateZones, 0.0, 0.5);
-        return RZZone(0, 0, 0.5, 1);
+        return RZZoneForCustomOrAction(action, nil) ?: RZZone(0, 0, 0.5, 1);
     }
 
     if ([area isEqualToString:@"right"]) {
         NSString *action = sc[@"right"] ?: (isPortrait ? (sc[@"portraitRight"] ?: @"rightHalf")
                                                        : (sc[@"landscapeRight"] ?: @"rightHalf"));
+        if (RZIsDisabledAction(action))           return nil;
+        if ([action isEqualToString:@"custom"])   return RZCustomZoneForArea(area, sc, customW, customH);
         if ([action isEqualToString:@"template"]) return RZTemplateZoneAtRatio(templateZones, 1.0, 0.5);
-        return RZZone(0.5, 0, 0.5, 1);
+        return RZZoneForCustomOrAction(action, nil) ?: RZZone(0.5, 0, 0.5, 1);
     }
 
     // Corners: tl, tr, bl, br
@@ -476,12 +817,9 @@ NSMutableDictionary *RZZoneForArea(NSString *area,
     if (!key) return nil;
 
     NSString *action = sc[area] ?: sc[key] ?: sc[fallbackKey] ?: @"quarters";
+    if (RZIsDisabledAction(action)) return nil;
 
-    if ([action isEqualToString:@"topHalf"])       return RZZone(0, 0, 1, 0.5);
-    if ([action isEqualToString:@"bottomHalf"])    return RZZone(0, 0.5, 1, 0.5);
-    if ([action isEqualToString:@"leftHalf"])      return RZZone(0, 0, 0.5, 1);
-    if ([action isEqualToString:@"rightHalf"])     return RZZone(0.5, 0, 0.5, 1);
-    if ([action isEqualToString:@"maximize"])      return RZZone(0, 0, 1, 1);
+    if ([action isEqualToString:@"custom"]) return RZCustomZoneForArea(area, sc, customW, customH);
 
     if ([action isEqualToString:@"halves"]) {
         if (isPortrait) {
@@ -493,19 +831,15 @@ NSMutableDictionary *RZZoneForArea(NSString *area,
         }
     }
 
-    if ([action isEqualToString:@"custom"]) {
-        if ([area isEqualToString:@"tl"])      return RZZone(0, 0, customW, customH);
-        if ([area isEqualToString:@"tr"])      return RZZone(1.0 - customW, 0, customW, customH);
-        if ([area isEqualToString:@"bl"])      return RZZone(0, 1.0 - customH, customW, customH);
-        if ([area isEqualToString:@"br"])      return RZZone(1.0 - customW, 1.0 - customH, customW, customH);
-    }
-
     if ([action isEqualToString:@"template"]) {
         if ([area isEqualToString:@"tl"])      return RZTemplateZoneAtRatio(templateZones, 0.0, 0.0);
         if ([area isEqualToString:@"tr"])      return RZTemplateZoneAtRatio(templateZones, 1.0, 0.0);
         if ([area isEqualToString:@"bl"])      return RZTemplateZoneAtRatio(templateZones, 0.0, 1.0);
         if ([area isEqualToString:@"br"])      return RZTemplateZoneAtRatio(templateZones, 1.0, 1.0);
     }
+
+    NSMutableDictionary *std = RZZoneForCustomOrAction(action, nil);
+    if (std) return std;
 
     // Default quarters
     if ([area isEqualToString:@"tl"])      return RZZone(0, 0, 0.5, 0.5);
@@ -546,6 +880,43 @@ NSDictionary *RZSnapZoneForPointer(NSPoint ns,
     if (!area) return nil;
 
     double rx = (ns.x - NSMinX(visibleFrame)) / MAX(NSWidth(visibleFrame), 1.0);
+    double ry = (NSMaxY(visibleFrame) - ns.y) / MAX(NSHeight(visibleFrame), 1.0);
+    rx = fmin(fmax(rx, 0.0), 1.0);
+    ry = fmin(fmax(ry, 0.0), 1.0);
+
+    // Custom edge snap points take precedence on that edge when defined
+    BOOL isEdge = ([area isEqualToString:@"top"] || [area isEqualToString:@"bottom"] ||
+                   [area isEqualToString:@"left"] || [area isEqualToString:@"right"]);
+    if (isEdge && [snapConfig[@"edgePoints"] isKindOfClass:NSArray.class]) {
+        NSMutableArray *matching = [NSMutableArray array];
+        for (id item in snapConfig[@"edgePoints"]) {
+            if ([item isKindOfClass:NSDictionary.class] && [item[@"edge"] isEqualToString:area]) {
+                [matching addObject:item];
+            }
+        }
+        if (matching.count > 0) {
+            double t = ([area isEqualToString:@"top"] || [area isEqualToString:@"bottom"]) ? rx : ry;
+            NSDictionary *best = nil;
+            double bestDist = 1e9;
+            for (NSDictionary *pt in matching) {
+                double s = [pt[@"start"] doubleValue];
+                double e = [pt[@"end"] doubleValue];
+                if (t >= s - 0.001 && t <= e + 0.001) {
+                    double dist = fabs(t - (s + e) * 0.5);
+                    if (dist < bestDist) {
+                        bestDist = dist;
+                        best = pt;
+                    }
+                }
+            }
+            if (!best) return nil;
+            NSDictionary *zone = RZZoneForCustomOrAction(best[@"action"] ?: @"custom", best[@"rect"]);
+            if (!zone) return nil;
+            NSString *ptID = best[@"id"] ?: @"pt";
+            return @{@"zone": zone, @"kind": [NSString stringWithFormat:@"ep:%@", ptID]};
+        }
+    }
+
     NSDictionary *zone = RZZoneForArea(area, isPortrait, snapConfig, templateZones, rx);
     if (!zone) return nil;
 
@@ -593,4 +964,25 @@ NSPoint RZZoomMapPoint(NSPoint glass, NSRect display, NSPoint centre, double fac
     p.x = fmin(fmax(p.x, NSMinX(display)), NSMaxX(display));
     p.y = fmin(fmax(p.y, NSMinY(display)), NSMaxY(display));
     return p;
+}
+
+CGRect RZUnsnapRestoredFrame(CGSize restoredSize,
+                             CGPoint cursor,
+                             double grabRatioX,
+                             double grabOffsetY,
+                             double minTopY) {
+    double r = fmin(fmax(0.0, grabRatioX), 1.0);
+    double w = restoredSize.width;
+    double h = restoredSize.height;
+    double margin = fmin(24.0, w * 0.15);
+    double anchorX = r * w;
+    if (w > 2.0 * margin) {
+        anchorX = fmin(fmax(margin, anchorX), w - margin);
+    }
+    double newX = round(cursor.x - anchorX);
+    double newY = round(cursor.y - grabOffsetY);
+    if (newY < minTopY) {
+        newY = minTopY;
+    }
+    return CGRectMake(newX, newY, w, h);
 }

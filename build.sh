@@ -4,6 +4,12 @@ set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP="$DIR/build/RectZones.app"
 
+if [ -d "/Library/Developer/CommandLineTools" ] && [ -z "${DEVELOPER_DIR:-}" ]; then
+  if ! clang --version >/dev/null 2>&1; then
+    export DEVELOPER_DIR="/Library/Developer/CommandLineTools"
+  fi
+fi
+
 # Version has exactly one source of truth: the git tag (v1.0.0 -> 1.0.0).
 #
 # RZ_VERSION overrides it, and that override is not a convenience — a build from
@@ -38,7 +44,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 clang -O2 -fobjc-arc \
   "$DIR/src/main.m" "$DIR/src/rzcore.m" \
   -o "$APP/Contents/MacOS/RectZones" \
-  -framework Cocoa -framework ApplicationServices -framework Carbon
+  -framework Cocoa -framework ApplicationServices -framework Carbon -framework ServiceManagement
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

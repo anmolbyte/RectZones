@@ -230,6 +230,7 @@ static void test_config(void) {
     eqi(RZGapFromConfig(@{@"gap": @0}), 0, "explicit gap 0 survives");
     eqi(RZGapFromConfig(@{@"gap": @24}), 24, "explicit gap is read");
     ok([RZTriggerFromConfig(@{@"trigger": @"fn"}) isEqualToString:@"fn"], "explicit trigger is read");
+    ok([RZTriggerFromConfig(@{@"trigger": @"none"}) isEqualToString:@"none"], "disabled trigger is preserved");
 
     group("config round trip");
     NSDictionary *cfg = RZConfigDictionary(RZPresetTemplates(), @"abc", nil, nil, @"alt", 7, 12, RZDefaultShortcuts(), nil);
@@ -378,20 +379,26 @@ static void test_config(void) {
     ok([defSnap[@"landscapeTop"] isEqualToString:@"maximize"], "landscape top defaults to maximize");
     ok([defSnap[@"landscapeBottom"] isEqualToString:@"thirds"], "landscape bottom defaults to thirds");
     eqi([defSnap[@"cornerCustomWidth"] integerValue], 50, "custom corner width defaults to 50");
+    eqi([defSnap[@"snapDelayMs"] integerValue], 0, "snap delay defaults to 0 ms (instant)");
+    ok([defSnap[@"restoreOnUnsnap"] boolValue], "restore on unsnap defaults to YES");
 
     NSDictionary *snapCfgRound = RZConfigDictionary(ps, @"aaa", nil, nil, @"cmd", 0, 8, nil, defSnap);
     ok(snapCfgRound[@"snapping"] != nil, "snapping dictionary encoded");
     ok([snapCfgRound[@"snapping"][@"portraitTop"] isEqualToString:@"topHalf"], "snapping preserved in config");
+    eqi([snapCfgRound[@"snapping"][@"snapDelayMs"] integerValue], 0, "snap delay encoded in config");
+    ok([snapCfgRound[@"snapping"][@"restoreOnUnsnap"] boolValue], "restore on unsnap encoded in config");
 
     // Decoding corrupt or custom snapping configs
-    ok(RZSnappingConfigFromConfig(nil).count == 18, "nil config gets defaults");
-    ok(RZSnappingConfigFromConfig(@{}).count == 18, "empty config gets defaults");
-    NSDictionary *customSnapIn = @{@"snapping": @{@"portraitTop": @"maximize", @"portraitTL": @"topHalf", @"cornerCustomWidth": @35, @"cornerCustomHeight": @150}};
+    ok(RZSnappingConfigFromConfig(nil).count == RZDefaultSnappingConfig().count, "nil config gets defaults");
+    ok(RZSnappingConfigFromConfig(@{}).count == RZDefaultSnappingConfig().count, "empty config gets defaults");
+    NSDictionary *customSnapIn = @{@"snapping": @{@"portraitTop": @"maximize", @"portraitTL": @"topHalf", @"cornerCustomWidth": @35, @"cornerCustomHeight": @150, @"snapDelayMs": @120, @"restoreOnUnsnap": @NO}};
     NSDictionary *customDecoded = RZSnappingConfigFromConfig(customSnapIn);
     ok([customDecoded[@"portraitTop"] isEqualToString:@"maximize"], "custom portraitTop recovered");
     ok([customDecoded[@"portraitTL"] isEqualToString:@"topHalf"], "custom portraitTL recovered");
     eqi([customDecoded[@"cornerCustomWidth"] integerValue], 35, "valid custom corner width recovered");
     eqi([customDecoded[@"cornerCustomHeight"] integerValue], 50, "out-of-range corner height clamped to default");
+    eqi([customDecoded[@"snapDelayMs"] integerValue], 120, "custom snap delay recovered");
+    ok(![customDecoded[@"restoreOnUnsnap"] boolValue], "custom restore on unsnap recovered");
 
     // Legacy migration check: portraitCorners -> individual corners
     NSDictionary *legacySnap = @{@"snapping": @{@"portraitCorners": @"halves"}};
@@ -529,6 +536,54 @@ static void test_config(void) {
     eqd([zCustTL[@"w"] doubleValue], 0.5, "per-display TL snap is left half width");
     eqd([zCustTL[@"h"] doubleValue], 1.0, "per-display TL snap is full height");
 
+    // Disabled / "none" / "-" actions for corners and edges
+    group("disabled / null snap actions");
+    ok(RZIsDisabledAction(@"none"), "RZIsDisabledAction recognizes 'none'");
+    ok(RZIsDisabledAction(@"-"), "RZIsDisabledAction recognizes '-'");
+    ok(RZIsDisabledAction(@"disabled"), "RZIsDisabledAction recognizes 'disabled'");
+    ok(RZIsDisabledAction(@"null"), "RZIsDisabledAction recognizes 'null'");
+    ok(!RZIsDisabledAction(@"quarters"), "RZIsDisabledAction rejects 'quarters'");
+    ok(!RZIsDisabledAction(nil), "RZIsDisabledAction rejects nil");
+
+    NSDictionary *cfgWithDisabled = @{
+        @"portraitTL": @"none",
+        @"portraitBottom": @"-",
+        @"landscapeTR": @"disabled",
+        @"landscapeTop": @"none",
+        @"displays": @{
+            @"disp-nocorners": @{
+                @"tl": @"none",
+                @"tr": @"-",
+                @"bottom": @"none"
+            }
+        }
+    };
+
+    // Portrait tests with disabled corner and edge
+    ok(RZZoneForArea(@"tl", YES, cfgWithDisabled, halvesZones, 0.5) == nil, "RZZoneForArea returns nil for disabled portrait TL");
+    ok(RZZoneForArea(@"bottom", YES, cfgWithDisabled, halvesZones, 0.5) == nil, "RZZoneForArea returns nil for disabled portrait bottom");
+    ok(RZZoneForArea(@"tr", YES, cfgWithDisabled, halvesZones, 0.5) != nil, "enabled portrait TR still returns zone");
+
+    // Landscape tests with disabled corner and top
+    ok(RZZoneForArea(@"tr", NO, cfgWithDisabled, halvesZones, 0.5) == nil, "RZZoneForArea returns nil for disabled landscape TR");
+    ok(RZZoneForArea(@"top", NO, cfgWithDisabled, halvesZones, 0.5) == nil, "RZZoneForArea returns nil for disabled landscape top");
+
+    // Pointer snapping with disabled zones returns nil
+    NSDictionary *snapDisTL = RZSnapZoneForPointer(NSMakePoint(5, 1900), portFrame, portVis, YES, cfgWithDisabled, halvesZones);
+    ok(snapDisTL == nil, "RZSnapZoneForPointer returns nil when slamming into disabled TL corner");
+    NSDictionary *snapDisBottom = RZSnapZoneForPointer(NSMakePoint(540, 5), portFrame, portVis, YES, cfgWithDisabled, halvesZones);
+    ok(snapDisBottom == nil, "RZSnapZoneForPointer returns nil when slamming into disabled bottom edge");
+
+    // Per-display custom config with disabled corners
+    NSDictionary *effNoCorners = RZSnappingConfigForDisplay(@"disp-nocorners", NO, cfgWithDisabled);
+    ok(RZZoneForArea(@"tl", NO, effNoCorners, halvesZones, 0.5) == nil, "custom display disabled tl returns nil");
+    ok(RZZoneForArea(@"tr", NO, effNoCorners, halvesZones, 0.5) == nil, "custom display disabled tr returns nil");
+    ok(RZZoneForArea(@"bottom", NO, effNoCorners, halvesZones, 0.5) == nil, "custom display disabled bottom returns nil");
+    ok(RZZoneForArea(@"bl", NO, effNoCorners, halvesZones, 0.5) != nil, "custom display unconfigured bl still returns default");
+
+    NSDictionary *snapCustomNoCorners = RZSnapZoneForPointer(NSMakePoint(5, 1280), landFrame, landVis, NO, effNoCorners, halvesZones);
+    ok(snapCustomNoCorners == nil, "RZSnapZoneForPointer returns nil on custom display with disabled TL");
+
     // Serialization & round-trip of displays dictionary in snapping
     NSDictionary *encodedFull = RZConfigDictionary(ps, @"aaa", nil, nil, @"cmd", 0, 8, nil, cfgWithDispSnap);
     ok(encodedFull[@"snapping"][@"displays"] != nil, "displays dictionary encoded in snapping");
@@ -641,6 +696,185 @@ static void test_zoom_map(void) {
     eqd(r.y, 270, "second display: its own centre is the fixed point (y)");
 }
 
+static void test_unsnap_restore(void) {
+    group("unsnap placement");
+
+    CGSize sz = CGSizeMake(1200, 880);
+
+    // Grabbed in the exact center (ratio 0.5): cursor stays centered on restored bar
+    CGRect f = RZUnsnapRestoredFrame(sz, CGPointMake(1152, 110), 0.5, 15, 30);
+    eqd(f.origin.x, 552, "center grab places left at cursor - w/2");
+    eqd(f.origin.y, 95, "y keeps grab offset below cursor");
+    eqd(f.size.width, 1200, "width matches restored size");
+    eqd(f.size.height, 880, "height matches restored size");
+
+    // Grabbed 75% to the right on a maximized window -> stays at 75% (900px in), not crammed to 32px corner
+    f = RZUnsnapRestoredFrame(sz, CGPointMake(1700, 110), 0.75, 15, 30);
+    eqd(f.origin.x, 800, "75% grab keeps cursor at 75% across restored width");
+
+    // Left-half snapped window pulled far right (cursor=1250): follows cursor instead of snapping back to 0
+    f = RZUnsnapRestoredFrame(sz, CGPointMake(1250, 110), 0.5, 15, 30);
+    eqd(f.origin.x, 650, "narrow snapped window pulled right follows cursor");
+
+    // Extreme edge grabs stay safely inside [margin, w - margin]
+    f = RZUnsnapRestoredFrame(sz, CGPointMake(1000, 110), 0.0, 15, 30);
+    eqd(f.origin.x, 976, "left-edge grab clamped inside 24px margin");
+    f = RZUnsnapRestoredFrame(sz, CGPointMake(1000, 110), 1.0, 15, 30);
+    eqd(f.origin.x, -176, "right-edge grab clamped inside 24px margin");
+
+    // Menu bar clamp on Y
+    f = RZUnsnapRestoredFrame(sz, CGPointMake(500, 20), 0.5, 15, 30);
+    eqd(f.origin.y, 30, "top edge clamped to menu bar minTopY");
+}
+
+static void test_custom_rects_and_edge_points(void) {
+    group("custom rects & edge points");
+
+    NSRect landFrame = NSMakeRect(0, 0, 2560, 1440);
+    NSRect landVis = NSMakeRect(0, 0, 2560, 1415);
+
+    // 1. Arbitrary custom rects per hotspot (edges & corners)
+    NSMutableDictionary *rawSnap = [@{
+        @"landscapeLeft": @"custom",
+        @"landscapeTL": @"custom",
+        @"landscapeCustomRects": @{
+            @"left": @{@"x": @0.0, @"y": @0.1, @"w": @0.4, @"h": @0.8},
+            @"tl":   @{@"x": @0.1, @"y": @0.1, @"w": @0.3, @"h": @0.3}
+        },
+        @"displays": @{
+            @"disp-1": @{
+                @"right": @"custom",
+                @"customRects": @{
+                    @"right": @{@"x": @0.65, @"y": @0.0, @"w": @0.35, @"h": @1.0}
+                }
+            }
+        }
+    } mutableCopy];
+
+    NSDictionary *encoded = RZConfigDictionary(RZPresetTemplates(), @"aaa", nil, nil, @"cmd", 0, 8, nil, rawSnap);
+    NSMutableDictionary *decoded = RZSnappingConfigFromConfig(encoded);
+    NSDictionary *effDef = RZSnappingConfigForDisplay(nil, NO, decoded);
+    NSDictionary *zLeft = RZZoneForArea(@"left", NO, effDef, nil, 0.5);
+    eqd([zLeft[@"x"] doubleValue], 0.0, "custom left rect x");
+    eqd([zLeft[@"y"] doubleValue], 0.1, "custom left rect y");
+    eqd([zLeft[@"w"] doubleValue], 0.4, "custom left rect w");
+    eqd([zLeft[@"h"] doubleValue], 0.8, "custom left rect h");
+
+    NSDictionary *zTL = RZZoneForArea(@"tl", NO, effDef, nil, 0.5);
+    eqd([zTL[@"x"] doubleValue], 0.1, "custom tl floating box x");
+    eqd([zTL[@"w"] doubleValue], 0.3, "custom tl floating box w");
+
+    // Per-display override inherits default custom left AND applies custom right
+    NSDictionary *effD1 = RZSnappingConfigForDisplay(@"disp-1", NO, decoded);
+    NSDictionary *d1Right = RZZoneForArea(@"right", NO, effD1, nil, 0.5);
+    eqd([d1Right[@"x"] doubleValue], 0.65, "per-display custom right x");
+    eqd([d1Right[@"w"] doubleValue], 0.35, "per-display custom right w");
+
+    // 2. Custom edge snap points (customize 1/3 & 2/3 bottom bands, plus left edge points)
+    NSMutableArray *pts = RZDefaultThirdsEdgePointsForEdge(@"bottom");
+    eqi((NSInteger)pts.count, 5, "default thirds seeds 5 editable bottom points");
+    // Disable leftTwoThirds (band 2) and resize centerThird (band 3) to custom rect
+    pts[1][@"action"] = @"none";
+    pts[2][@"action"] = @"custom";
+    pts[2][@"rect"] = RZZone(0.25, 0.0, 0.50, 1.0);
+    // Also add 2 points on left edge: top half -> TL quarter, bottom half -> custom
+    [pts addObject:[@{@"id": @"l-top", @"edge": @"left", @"start": @0.0, @"end": @0.5,
+                      @"action": @"tlQuarter", @"rect": RZZone(0, 0, 0.5, 0.5)} mutableCopy]];
+    [pts addObject:[@{@"id": @"l-bot", @"edge": @"left", @"start": @0.5, @"end": @1.0,
+                      @"action": @"custom", @"rect": RZZone(0, 0.4, 0.6, 0.6)} mutableCopy]];
+
+    NSMutableDictionary *epSnap = [@{
+        @"landscapeEdgePoints": pts,
+        @"displays": @{
+            @"disp-clear": @{
+                @"bottom": @"bottomHalf",
+                @"edgePoints": @[]
+            }
+        }
+    } mutableCopy];
+    NSDictionary *epDecoded = RZSnappingConfigFromConfig(@{@"snapping": epSnap});
+    NSDictionary *effEP = RZSnappingConfigForDisplay(nil, NO, epDecoded);
+
+    // Pointer at x=30% along bottom (inside disabled 20%-40% band) -> nil!
+    NSDictionary *hitDis = RZSnapZoneForPointer(NSMakePoint(0.30 * 2560, 5), landFrame, landVis, NO, effEP, nil);
+    ok(hitDis == nil, "disabled custom bottom edge point returns nil");
+
+    // Pointer at x=50% along bottom -> custom 25%..75% center box!
+    NSDictionary *hitCtr = RZSnapZoneForPointer(NSMakePoint(0.50 * 2560, 5), landFrame, landVis, NO, effEP, nil);
+    ok(hitCtr != nil, "active custom bottom edge point hits");
+    eqd([hitCtr[@"zone"][@"x"] doubleValue], 0.25, "custom bottom band x=0.25");
+    eqd([hitCtr[@"zone"][@"w"] doubleValue], 0.50, "custom bottom band w=0.50");
+
+    // Pointer on left edge at top 25% (AppKit y=1100 on 1415 vis -> top-down ry ~ 0.22)
+    NSDictionary *hitLTop = RZSnapZoneForPointer(NSMakePoint(5, 1100), landFrame, landVis, NO, effEP, nil);
+    ok(hitLTop != nil && [hitLTop[@"kind"] isEqualToString:@"ep:l-top"], "left upper edge hits l-top");
+    eqd([hitLTop[@"zone"][@"h"] doubleValue], 0.5, "l-top height is 0.5");
+
+    // Display with explicit empty edgePoints overrides orientation default and uses bottomHalf
+    NSDictionary *effClear = RZSnappingConfigForDisplay(@"disp-clear", NO, epDecoded);
+    NSDictionary *hitClear = RZSnapZoneForPointer(NSMakePoint(0.50 * 2560, 5), landFrame, landVis, NO, effClear, nil);
+    ok(hitClear != nil, "display with cleared edgePoints falls back to bottomHalf");
+    eqd([hitClear[@"zone"][@"h"] doubleValue], 0.5, "cleared edgePoints bottomHalf height is 0.5");
+
+    // Effective edge bars helper returns 5 synthetic bars on default landscape bottom
+    NSDictionary *defEff = RZSnappingConfigForDisplay(nil, NO, nil);
+    NSArray *defBotBars = RZEffectiveEdgeBarsForEdge(@"bottom", NO, defEff, nil);
+    eqi((NSInteger)defBotBars.count, 5, "default landscape bottom yields 5 visual/editable bars");
+    ok([defBotBars[1][@"synthetic"] boolValue], "synthetic flag set for uncustomized thirds");
+    eqd([defBotBars[1][@"start"] doubleValue], 0.20, "second thirds bar starts at 0.20");
+    eqd([defBotBars[1][@"end"] doubleValue], 0.40, "second thirds bar ends at 0.40");
+
+    NSArray *defLeftBars = RZEffectiveEdgeBarsForEdge(@"left", NO, defEff, nil);
+    eqi((NSInteger)defLeftBars.count, 1, "default left edge yields 1 full-span bar");
+    eqd([defLeftBars[0][@"start"] doubleValue], 0.0, "single left bar starts at 0.0");
+    eqd([defLeftBars[0][@"end"] doubleValue], 1.0, "single left bar ends at 1.0");
+}
+
+static void test_cloud_setups(void) {
+    group("cloud setup serialization");
+
+    eqs(RZSetupSanitizedFilename(@"  /Work: Desk.. "), @"Work- Desk..", "sanitizes path separators cleanly");
+    eqs(RZSetupSanitizedFilename(@"..hidden"), @"hidden", "strips leading dots");
+    eqs(RZSetupSanitizedFilename(@"   "), @"Untitled Setup", "blank name defaults cleanly");
+
+    NSArray<RZTemplate *> *ps = RZPresetTemplates();
+    NSMutableDictionary *snap = [RZDefaultSnappingConfig() mutableCopy];
+    snap[@"landscapeEdgePoints"] = RZDefaultThirdsEdgePointsForEdge(@"bottom");
+    NSDictionary *base = RZConfigDictionary(ps, ps[0].uuid, nil, @{@"disp1": ps[1].uuid},
+                                            @"cmd", 0, 8, @{@"maximize": @{@"key": @36, @"mods": @1}}, snap);
+    NSDate *dt = [NSDate dateWithTimeIntervalSince1970:1700000000];
+    NSDictionary *setup = RZSetupDictionary(base, @"Studio Desk", @"MacBook Pro", 2, dt);
+
+    NSData *json = [NSJSONSerialization dataWithJSONObject:setup options:0 error:nil];
+    ok(json != nil, "setup serializes cleanly to JSON");
+    NSDictionary *parsed = [NSJSONSerialization JSONObjectWithData:json options:0 error:nil];
+    NSDictionary *meta = RZSetupMetadataFromConfig(parsed);
+    eqs(meta[@"name"], @"Studio Desk", "metadata name round-trips");
+    eqs(meta[@"device"], @"MacBook Pro", "metadata device round-trips");
+    eqi([meta[@"screens"] integerValue], 2, "metadata screen count round-trips");
+    eqi([meta[@"templatesCount"] integerValue], 5, "template count parsed");
+
+    NSDictionary *decodedSnap = RZSnappingConfigFromConfig(parsed);
+    eqi((NSInteger)[decodedSnap[@"landscapeEdgePoints"] count], 5, "edgePoints survive setup export/import");
+    eqs(decodedSnap[@"previewStyle"], @"translucent", "default preview style is translucent");
+    eqs(decodedSnap[@"previewColor"], @"accent", "default preview color is accent");
+    NSDictionary *corruptMeta = RZSetupMetadataFromConfig(@{@"meta": @"bad"});
+    eqs(corruptMeta[@"name"], @"Setup", "corrupt metadata recovers cleanly");
+
+    group("snap preview preferences");
+    eqs(RZSanitizePreviewStyle(@"outline"), @"outline", "accepts outline preview style");
+    eqs(RZSanitizePreviewStyle(@"SUBTLE"), @"subtle", "normalizes preview style case");
+    eqs(RZSanitizePreviewStyle(@"bogus"), @"translucent", "rejects unknown preview style");
+    eqs(RZSanitizePreviewColor(@"#0a84ff"), @"#0A84FF", "normalizes hex color");
+    eqs(RZSanitizePreviewColor(@"#123"), @"accent", "rejects short hex");
+    eqs(RZSanitizePreviewColor(@"#ZZZZZZ"), @"accent", "rejects non-hex digits");
+    NSDictionary *customPrevCfg = RZSnappingConfigFromConfig(@{
+        @"snapping": @{@"previewStyle": @"outline", @"previewColor": @"#ff5500"}
+    });
+    eqs(customPrevCfg[@"previewStyle"], @"outline", "round-trips previewStyle");
+    eqs(customPrevCfg[@"previewColor"], @"#FF5500", "round-trips previewColor");
+}
+
 #pragma mark -
 
 int main(void) {
@@ -652,6 +886,9 @@ int main(void) {
         test_config();
         test_log_timestamp();
         test_zoom_map();
+        test_unsnap_restore();
+        test_custom_rects_and_edge_points();
+        test_cloud_setups();
 
         printf("\n%d checks, %d failed\n", gChecks, gFails);
         if (gFails) { printf("FAILED\n"); return 1; }
