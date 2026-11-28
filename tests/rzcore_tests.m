@@ -875,6 +875,63 @@ static void test_cloud_setups(void) {
     eqs(customPrevCfg[@"previewColor"], @"#FF5500", "round-trips previewColor");
 }
 
+static void test_constrained_alignment(void) {
+    group("constrained window alignment");
+
+    CGRect container = CGRectMake(0, 30, 2304, 1266);
+
+    // 1. Unconstrained window stays at exact target frame
+    CGRect maxTarget = container;
+    CGRect exact = RZAlignedRectForConstrainedSize(maxTarget, CGSizeMake(2304, 1266), container);
+    eqd(exact.origin.x, 0, "unconstrained maximize x=0");
+    eqd(exact.origin.y, 30, "unconstrained maximize y=30");
+
+    // 2. System Settings (width clamped to 723, height fills) maximized centers horizontally
+    CGRect sysSettingsMax = RZAlignedRectForConstrainedSize(maxTarget, CGSizeMake(723, 1266), container);
+    eqd(sysSettingsMax.origin.x, 791, "constrained maximize centers horizontally");
+    eqd(sysSettingsMax.origin.y, 30, "constrained maximize keeps y=30 when height matches");
+    eqd(sysSettingsMax.size.width, 723, "constrained maximize preserves actual width");
+
+    // 3. Fixed-size window (760x540) maximized centers in both axes
+    CGRect fixedMax = RZAlignedRectForConstrainedSize(maxTarget, CGSizeMake(760, 540), container);
+    eqd(fixedMax.origin.x, 772, "fixed-size maximize centers x");
+    eqd(fixedMax.origin.y, 393, "fixed-size maximize centers y");
+
+    // 4. Right half with narrower fixed-width hugs right edge instead of leaving gap
+    CGRect rightHalf = CGRectMake(1152, 30, 1152, 1266);
+    CGRect rightNarrow = RZAlignedRectForConstrainedSize(rightHalf, CGSizeMake(723, 1266), container);
+    eqd(rightNarrow.origin.x, 2304 - 723, "right half aligns constrained width to right edge");
+    eqd(rightNarrow.origin.y, 30, "right half keeps y=30");
+
+    // 5. Left half hugs left edge and centers vertically if height is smaller
+    CGRect leftHalf = CGRectMake(0, 30, 1152, 1266);
+    CGRect leftFixed = RZAlignedRectForConstrainedSize(leftHalf, CGSizeMake(600, 500), container);
+    eqd(leftFixed.origin.x, 0, "left half hugs left edge");
+    eqd(leftFixed.origin.y, 30 + (1266 - 500) / 2.0, "left half centers fixed height");
+
+    // 6. Top half centers horizontally and hugs top edge
+    CGRect topHalf = CGRectMake(0, 30, 2304, 633);
+    CGRect topFixed = RZAlignedRectForConstrainedSize(topHalf, CGSizeMake(760, 400), container);
+    eqd(topFixed.origin.x, 772, "top half centers constrained width");
+    eqd(topFixed.origin.y, 30, "top half hugs top edge");
+
+    // 7. Bottom-right corner with window taller/wider than target hugs bottom-right and stays inside screen
+    CGRect brQuarter = CGRectMake(1152, 663, 1152, 633);
+    CGRect brMinSize = RZAlignedRectForConstrainedSize(brQuarter, CGSizeMake(760, 700), container);
+    eqd(brMinSize.origin.x, 2304 - 760, "bottom-right hugs right edge");
+    eqd(brMinSize.origin.y, 1296 - 700, "bottom-right tall min-height shifts up to stay inside container");
+
+    // 8. Center third and almost maximize center constrained windows
+    CGRect centerThird = CGRectMake(768, 30, 768, 1266);
+    CGRect ctrAligned = RZAlignedRectForConstrainedSize(centerThird, CGSizeMake(723, 1266), container);
+    eqd(ctrAligned.origin.x, 791, "center third centers narrower window");
+
+    CGRect paddedContainer = CGRectMake(8, 38, 2288, 1250);
+    CGRect paddedLeftHalf = CGRectMake(8, 38, 1136, 1250);
+    CGRect padLeft = RZAlignedRectForConstrainedSize(paddedLeftHalf, CGSizeMake(723, 1250), paddedContainer);
+    eqd(padLeft.origin.x, 8, "padded left half keeps left gap");
+}
+
 #pragma mark -
 
 int main(void) {
@@ -889,6 +946,7 @@ int main(void) {
         test_unsnap_restore();
         test_custom_rects_and_edge_points();
         test_cloud_setups();
+        test_constrained_alignment();
 
         printf("\n%d checks, %d failed\n", gChecks, gFails);
         if (gFails) { printf("FAILED\n"); return 1; }

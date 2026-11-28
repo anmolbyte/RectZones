@@ -225,6 +225,16 @@ CGRect RZUnsnapRestoredFrame(CGSize restoredSize,
                              double grabOffsetY,
                              double minTopY);
 
+// Computes an adjusted CG frame when an app enforces minimum/maximum/fixed
+// window dimensions (actualSize != target.size). Full-span or centered targets
+// center the constrained window instead of pinning it to target.origin (so
+// maximizing System Settings centers it horizontally rather than slamming it
+// to the left edge); edge-touching targets hug their respective edge, and
+// oversized windows are clamped within container when they fit.
+CGRect RZAlignedRectForConstrainedSize(CGRect target,
+                                       CGSize actualSize,
+                                       CGRect container);
+
 #pragma mark - Diagnostics
 
 // The prefix on every diagnostic log line: ISO 8601, local time, milliseconds and a

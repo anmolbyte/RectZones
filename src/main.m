@@ -821,6 +821,14 @@ static BOOL RZWindowFrameGet(AXUIElementRef win, CGRect *out) {
     return YES;
 }
 
+static void RZSetWindowPosition(AXUIElementRef win, CGPoint pt) {
+    AXValueRef pv = AXValueCreate(kAXValueTypeCGPoint, &pt);
+    if (pv) {
+        AXUIElementSetAttributeValue(win, CFSTR("AXPosition"), pv);
+        CFRelease(pv);
+    }
+}
+
 static void RZSetWindowFrame(AXUIElementRef win, CGRect rect) {
     CGPoint pt = rect.origin;
     CGSize sz = rect.size;
@@ -851,6 +859,7 @@ static CGWindowID RZWindowID(AXUIElementRef win) {
 @property (nonatomic) CGRect restoreRect;
 @property (nonatomic) CGRect snappedRect;
 @property (nonatomic) CFAbsoluteTime timestamp;
+@property (nonatomic) uint64_t snapGen;
 @end
 
 @implementation RZWindowRecord
@@ -858,9 +867,11 @@ static CGWindowID RZWindowID(AXUIElementRef win) {
 
 @interface RZWindowHistory : NSObject
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, RZWindowRecord *> *records;
+@property (nonatomic) uint64_t nextGen;
 + (instancetype)shared;
-- (void)recordPreSnapFrame:(CGRect)cur snappedFrame:(CGRect)target forWindow:(AXUIElementRef)win;
-- (void)updateSettledSnappedFrame:(CGRect)actual forWindow:(AXUIElementRef)win;
+- (uint64_t)recordPreSnapFrame:(CGRect)cur snappedFrame:(CGRect)target forWindow:(AXUIElementRef)win;
+- (uint64_t)currentGenerationForWindow:(AXUIElementRef)win;
+- (void)updateSettledSnappedFrame:(CGRect)actual forWindow:(AXUIElementRef)win generation:(uint64_t)gen;
 - (RZWindowRecord *)recordForWindow:(AXUIElementRef)win;
 - (void)markUnsnappedForWindow:(AXUIElementRef)win;
 - (void)removeRecordForWindow:(AXUIElementRef)win;
@@ -878,14 +889,16 @@ static CGWindowID RZWindowID(AXUIElementRef win) {
     return s;
 }
 
-- (void)recordPreSnapFrame:(CGRect)cur snappedFrame:(CGRect)target forWindow:(AXUIElementRef)win {
+- (uint64_t)recordPreSnapFrame:(CGRect)cur snappedFrame:(CGRect)target forWindow:(AXUIElementRef)win {
     CGWindowID wid = RZWindowID(win);
-    if (!wid) return;
+    if (!wid) return 0;
+    uint64_t gen = ++self.nextGen;
     RZWindowRecord *rec = self.records[@(wid)];
     if (!rec) {
         rec = [RZWindowRecord new];
         rec.restoreRect = cur;
         rec.snappedRect = target;
+        rec.snapGen = gen;
         rec.timestamp = CFAbsoluteTimeGetCurrent();
         self.records[@(wid)] = rec;
         RZLog(@"windowHistory: recorded pre=(%.0f,%.0f,%.0f,%.0f) snapped=(%.0f,%.0f,%.0f,%.0f) for wid=%u",
@@ -904,6 +917,7 @@ static CGWindowID RZWindowID(AXUIElementRef win) {
                   (unsigned int)wid);
         }
         rec.snappedRect = target;
+        rec.snapGen = gen;
         rec.timestamp = CFAbsoluteTimeGetCurrent();
     }
     if (self.records.count > 100) {
@@ -914,15 +928,24 @@ static CGWindowID RZWindowID(AXUIElementRef win) {
         }
         [self.records removeObjectsForKeys:stale];
     }
+    return gen;
 }
 
-- (void)updateSettledSnappedFrame:(CGRect)actual forWindow:(AXUIElementRef)win {
+- (uint64_t)currentGenerationForWindow:(AXUIElementRef)win {
+    CGWindowID wid = RZWindowID(win);
+    if (!wid) return 0;
+    return self.records[@(wid)].snapGen;
+}
+
+- (void)updateSettledSnappedFrame:(CGRect)actual forWindow:(AXUIElementRef)win generation:(uint64_t)gen {
     CGWindowID wid = RZWindowID(win);
     if (!wid) return;
     RZWindowRecord *rec = self.records[@(wid)];
-    if (!rec || rec.snappedRect.size.width <= 0) return;
+    if (!rec || rec.snapGen != gen || rec.snappedRect.size.width <= 0) return;
     if (fabs(actual.size.width - rec.snappedRect.size.width) > 4.0 ||
-        fabs(actual.size.height - rec.snappedRect.size.height) > 4.0) {
+        fabs(actual.size.height - rec.snappedRect.size.height) > 4.0 ||
+        fabs(actual.origin.x - rec.snappedRect.origin.x) > 4.0 ||
+        fabs(actual.origin.y - rec.snappedRect.origin.y) > 4.0) {
         rec.snappedRect = actual;
         rec.timestamp = CFAbsoluteTimeGetCurrent();
         RZLog(@"windowHistory: settled snapped=(%.0f,%.0f,%.0f,%.0f) for wid=%u",
@@ -942,6 +965,7 @@ static CGWindowID RZWindowID(AXUIElementRef win) {
     RZWindowRecord *rec = self.records[@(wid)];
     if (rec) {
         rec.snappedRect = CGRectZero;
+        rec.snapGen = ++self.nextGen;
         rec.timestamp = CFAbsoluteTimeGetCurrent();
     }
 }
@@ -954,25 +978,69 @@ static CGWindowID RZWindowID(AXUIElementRef win) {
 
 @end
 
+static CGRect RZSnapContainerCG(CGRect targetCG) {
+    NSScreen *s = RZScreenAtCG(CGPointMake(CGRectGetMidX(targetCG), CGRectGetMidY(targetCG)))
+               ?: NSScreen.screens.firstObject;
+    return s ? RZCGFromNS(RZPaddedNS(s.visibleFrame)) : targetCG;
+}
+
+static CGRect RZAlignWindowIfConstrained(AXUIElementRef win, CGRect targetCG,
+                                         CGRect currentFrame, CGRect containerCG,
+                                         BOOL *didMove) {
+    if (didMove) *didMove = NO;
+    CGRect aligned = RZAlignedRectForConstrainedSize(targetCG, currentFrame.size, containerCG);
+    if (fabs(aligned.origin.x - currentFrame.origin.x) > 1.5 ||
+        fabs(aligned.origin.y - currentFrame.origin.y) > 1.5) {
+        RZSetWindowPosition(win, aligned.origin);
+        if (didMove) *didMove = YES;
+        CGRect afterAlign = CGRectZero;
+        return RZWindowFrameGet(win, &afterAlign) ? afterAlign : aligned;
+    }
+    return currentFrame;
+}
+
 // Snap a window and record both its pre-snap frame and its actual post-resize frame.
-// Recording the actual resulting frame ensures unsnap detection still matches even
-// when an app enforces minimum width/height constraints and clamps targetCG.
+// Constrained windows (e.g. fixed-width System Settings) are centered/edge-aligned
+// within the screen container so maximizing doesn't jam them to the left edge.
 static void RZSnapWindowAndRecord(AXUIElementRef win, CGRect targetCG) {
     if (!win) return;
     CGRect preFrame = CGRectZero;
     BOOL hasPre = RZWindowFrameGet(win, &preFrame);
     RZSetWindowFrame(win, targetCG);
+
+    CGRect containerCG = RZSnapContainerCG(targetCG);
     CGRect actualFrame = CGRectZero;
-    CGRect snapped = RZWindowFrameGet(win, &actualFrame) ? actualFrame : targetCG;
+    CGRect snapped = targetCG;
+    if (RZWindowFrameGet(win, &actualFrame)) {
+        BOOL moved = NO;
+        snapped = RZAlignWindowIfConstrained(win, targetCG, actualFrame, containerCG, &moved);
+        if (moved) {
+            RZLog(@"snap align constrained: target=(%.0f,%.0f,%.0f,%.0f) actual=(%.0f,%.0f) -> (%.0f,%.0f)",
+                  targetCG.origin.x, targetCG.origin.y, targetCG.size.width, targetCG.size.height,
+                  actualFrame.size.width, actualFrame.size.height, snapped.origin.x, snapped.origin.y);
+        }
+    }
+
     if (hasPre) {
-        [RZWindowHistory.shared recordPreSnapFrame:preFrame snappedFrame:snapped forWindow:win];
+        uint64_t snapGen = [RZWindowHistory.shared recordPreSnapFrame:preFrame snappedFrame:snapped forWindow:win];
+        if (!snapGen) return;
         // Apps like SwiftUI System Settings may finish clamping/relayout asynchronously
-        // after AXSize returns; re-read briefly later so unsnap matches the settled size.
+        // after AXSize returns; re-read briefly later so alignment & unsnap match settled size.
         CFRetain(win);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            CGRect settled = CGRectZero;
-            if (RZWindowFrameGet(win, &settled)) {
-                [RZWindowHistory.shared updateSettledSnappedFrame:settled forWindow:win];
+            if ((NSEvent.pressedMouseButtons & 1) == 0 &&
+                [RZWindowHistory.shared currentGenerationForWindow:win] == snapGen) {
+                CGRect settled = CGRectZero;
+                if (RZWindowFrameGet(win, &settled)) {
+                    BOOL asyncClamped = (fabs(settled.size.width - snapped.size.width) > 2.0 ||
+                                         fabs(settled.size.height - snapped.size.height) > 2.0);
+                    BOOL nearOrigin = (fabs(settled.origin.x - snapped.origin.x) < 12.0 &&
+                                       fabs(settled.origin.y - snapped.origin.y) < 12.0);
+                    if (asyncClamped && nearOrigin) {
+                        settled = RZAlignWindowIfConstrained(win, targetCG, settled, containerCG, NULL);
+                    }
+                    [RZWindowHistory.shared updateSettledSnappedFrame:settled forWindow:win generation:snapGen];
+                }
             }
             CFRelease(win);
         });
@@ -989,7 +1057,7 @@ static void RZSnapWindowAndRecord(AXUIElementRef win, CGRect targetCG) {
 @property (nonatomic) BOOL mouseDownFlag, dragging, triggerDown, overlayActive;
 @property (nonatomic) BOOL logTrig;
 @property (nonatomic) NSInteger logHover;
-@property (nonatomic) BOOL windowMoving, titleGrab, loggedInactive, customDown;
+@property (nonatomic) BOOL windowMoving, titleGrab, loggedInactive, customDown, isResizing;
 @property (nonatomic) BOOL unsnapDone;
 @property (nonatomic) CGRect initialWindowRect;
 @property (nonatomic) CGFloat grabOffsetY;
@@ -1143,8 +1211,11 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
     self.grabRatioX = (wf.size.width > 0)
         ? MIN(MAX(0.0, (p.x - wf.origin.x) / wf.size.width), 1.0)
         : 0.5;
-    self.titleGrab = (p.y - wf.origin.y) >= 0 && (p.y - wf.origin.y) <= 42 &&
-                     p.x >= wf.origin.x && p.x <= wf.origin.x + wf.size.width;
+    // Exclude a 5pt outer resize border so top/corner manual resizes never count
+    // as titlebar drags, while covering unified toolbars like System Settings.
+    CGFloat dy = p.y - wf.origin.y;
+    CGFloat dx = p.x - wf.origin.x;
+    self.titleGrab = (dy >= 5.0 && dy <= 48.0 && dx >= 5.0 && dx <= wf.size.width - 5.0);
     return YES;
 }
 
@@ -1204,6 +1275,7 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
             self.lastPointer = p;
             self.windowMoving = NO;
             self.titleGrab = NO;
+            self.isResizing = NO;
             self.unsnapDone = NO;
             self.initialWindowRect = CGRectZero;
             self.grabOffsetY = 0;
@@ -1268,20 +1340,19 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
             // Restore pre-snap size when unsnapping (dragging away from a snapped edge).
             // Allow unified toolbars/draggable headers (>42px) whenever windowMoving is
             // confirmed and the window's size hasn't changed (not a manual border resize).
-            if (self.windowMoving && !self.triggerDown &&
+            if (self.windowMoving && !self.triggerDown && !self.isResizing &&
                 !self.unsnapDone && [RZStore.shared restoreOnUnsnap] && self.window) {
                 RZWindowRecord *rec = [RZWindowHistory.shared recordForWindow:self.window];
                 if (rec && rec.restoreRect.size.width >= 100 && rec.restoreRect.size.height >= 100 &&
                     rec.snappedRect.size.width > 0) {
-                    BOOL moveNotResize = self.titleGrab;
-                    if (!moveNotResize) {
-                        CGRect curSz = CGRectZero;
-                        if (RZWindowFrameGet(self.window, &curSz) &&
-                            fabs(curSz.size.width - self.initialWindowRect.size.width) <= 2.0 &&
-                            fabs(curSz.size.height - self.initialWindowRect.size.height) <= 2.0) {
-                            moveNotResize = YES;
-                        }
+                    CGRect curSz = CGRectZero;
+                    BOOL haveFrame = RZWindowFrameGet(self.window, &curSz);
+                    if (haveFrame &&
+                        (fabs(curSz.size.width - self.initialWindowRect.size.width) > 4.0 ||
+                         fabs(curSz.size.height - self.initialWindowRect.size.height) > 4.0)) {
+                        self.isResizing = YES;
                     }
+                    BOOL moveNotResize = !self.isResizing && haveFrame;
                     BOOL isSnapped = (fabs(self.initialWindowRect.size.width - rec.snappedRect.size.width) <= 25.0 &&
                                       fabs(self.initialWindowRect.size.height - rec.snappedRect.size.height) <= 25.0);
                     BOOL sizeDiffers = (fabs(rec.restoreRect.size.width - self.initialWindowRect.size.width) > 20.0 ||
@@ -1308,8 +1379,7 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
                             }
                             CGRect curAfter;
                             if (RZWindowFrameGet(self.window, &curAfter)) {
-                                restoredFrame = CGRectMake(curAfter.origin.x, curAfter.origin.y,
-                                                           restoredSize.width, restoredSize.height);
+                                restoredFrame = curAfter;
                             } else {
                                 restoredFrame = RZUnsnapRestoredFrame(restoredSize, p,
                                                                       self.grabRatioX, self.grabOffsetY,
@@ -1331,11 +1401,10 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
                             restoredFrame = RZUnsnapRestoredFrame(restoredSize, curAnchorP,
                                                                   self.grabRatioX, self.grabOffsetY,
                                                                   minTopY);
-                            CGPoint pt = restoredFrame.origin;
-                            AXValueRef pv = AXValueCreate(kAXValueTypeCGPoint, &pt);
-                            if (pv) {
-                                AXUIElementSetAttributeValue(self.window, CFSTR("AXPosition"), pv);
-                                CFRelease(pv);
+                            RZSetWindowPosition(self.window, restoredFrame.origin);
+                            CGRect curAfter;
+                            if (RZWindowFrameGet(self.window, &curAfter)) {
+                                restoredFrame = curAfter;
                             }
                         }
                         RZLog(@"unsnap: p=(%.0f,%.0f) ratio=%.2f sameW=%d -> restoring window to (%.0f, %.0f, %.0f, %.0f)",
@@ -1362,6 +1431,13 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
                     [self clearCancelGrace];
                     [self updateWithMouse:p];
                 } else if (!self.overlayActive) {
+                    if (!self.windowMoving && self.window && !self.isResizing) {
+                        CGPoint now;
+                        if (RZWindowPos(self.window, &now) &&
+                            (fabs(now.x - self.windowStart.x) > 1 || fabs(now.y - self.windowStart.y) > 1)) {
+                            self.windowMoving = YES;
+                        }
+                    }
                     [self updateSnapWithMouse:p];
                 }
             }
@@ -1514,7 +1590,7 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
 // thirds (two-thirds between bands) · sides: halves.
 - (void)updateSnapWithMouse:(CGPoint)p {
     BOOL eligible = self.dragging && self.window && !self.overlayActive && !self.triggerDown &&
-                    (self.windowMoving || self.titleGrab);
+                    !self.isResizing && (self.windowMoving || self.titleGrab);
     if (!eligible) {
         if (self.snapActive || self.snapKind) [self clearSnap];
         return;
@@ -1535,12 +1611,25 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
 
     NSDictionary *zone = res[@"zone"];
     NSString *kind = res[@"kind"];
+    NSTimeInterval snapDelay = [RZStore.shared snapDelayForScreen:screen];
 
     if (![kind isEqualToString:self.snapKind]) {
+        CGRect curSz = CGRectZero;
+        if (!self.unsnapDone && RZWindowFrameGet(self.window, &curSz) &&
+            (fabs(curSz.size.width - self.initialWindowRect.size.width) > 4.0 ||
+             fabs(curSz.size.height - self.initialWindowRect.size.height) > 4.0)) {
+            self.isResizing = YES;
+            [self clearSnap];
+            return;
+        }
         self.snapKind = kind;
         self.snapSince = CFAbsoluteTimeGetCurrent();
+        if (snapDelay > 0.001 && self.snapActive) {
+            self.snapActive = NO;
+            self.shownSnapRect = NSZeroRect;
+            dispatch_async(dispatch_get_main_queue(), ^{ [RZFootprint.shared hide]; });
+        }
     }
-    NSTimeInterval snapDelay = [RZStore.shared snapDelayForScreen:screen];
     if (snapDelay > 0.001) {
         if (CFAbsoluteTimeGetCurrent() - self.snapSince < snapDelay) return;
     }
@@ -1860,9 +1949,23 @@ static OSStatus RZHotKeyHandler(EventHandlerCallRef next, EventRef event, void *
                 double ry = (wf.origin.y - cvf.origin.y) / cvf.size.height;
                 double rw = MIN(1.0, wf.size.width / cvf.size.width);
                 double rh = MIN(1.0, wf.size.height / cvf.size.height);
-                RZSetWindowFrame(win, CGRectMake(nvf.origin.x + rx * nvf.size.width,
-                                                 nvf.origin.y + ry * nvf.size.height,
-                                                 rw * nvf.size.width, rh * nvf.size.height));
+                CGRect dst = CGRectMake(nvf.origin.x + rx * nvf.size.width,
+                                        nvf.origin.y + ry * nvf.size.height,
+                                        rw * nvf.size.width, rh * nvf.size.height);
+                RZSetWindowFrame(win, dst);
+                CGRect actualNext = CGRectZero;
+                if (RZWindowFrameGet(win, &actualNext) &&
+                    actualNext.size.width <= nvf.size.width &&
+                    actualNext.size.height <= nvf.size.height) {
+                    CGFloat clampedX = MIN(MAX(actualNext.origin.x, nvf.origin.x),
+                                           CGRectGetMaxX(nvf) - actualNext.size.width);
+                    CGFloat clampedY = MIN(MAX(actualNext.origin.y, nvf.origin.y),
+                                           CGRectGetMaxY(nvf) - actualNext.size.height);
+                    if (fabs(clampedX - actualNext.origin.x) > 1.5 ||
+                        fabs(clampedY - actualNext.origin.y) > 1.5) {
+                        RZSetWindowPosition(win, CGPointMake(clampedX, clampedY));
+                    }
+                }
                 [RZWindowHistory.shared markUnsnappedForWindow:win];
             }
         }

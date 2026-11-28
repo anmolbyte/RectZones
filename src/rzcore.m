@@ -986,3 +986,44 @@ CGRect RZUnsnapRestoredFrame(CGSize restoredSize,
     }
     return CGRectMake(newX, newY, w, h);
 }
+
+static CGFloat RZAlignAxis(CGFloat tMin, CGFloat tLen, CGFloat aLen, CGFloat bMin, CGFloat bLen) {
+    static const CGFloat kEdgeTol = 4.0;
+    BOOL touchMin = (tMin - bMin) <= kEdgeTol;
+    BOOL touchMax = ((bMin + bLen) - (tMin + tLen)) <= kEdgeTol;
+
+    CGFloat pos;
+    if (touchMin && !touchMax) {
+        pos = tMin;
+    } else if (touchMax && !touchMin) {
+        pos = (tMin + tLen) - aLen;
+    } else {
+        pos = tMin + (tLen - aLen) * 0.5;
+    }
+
+    if (aLen <= bLen) {
+        pos = fmin(fmax(pos, bMin), (bMin + bLen) - aLen);
+    } else {
+        pos = bMin;
+    }
+    return round(pos);
+}
+
+CGRect RZAlignedRectForConstrainedSize(CGRect target,
+                                       CGSize actualSize,
+                                       CGRect container) {
+    if (actualSize.width <= 0 || actualSize.height <= 0 ||
+        target.size.width <= 0 || target.size.height <= 0) {
+        return target;
+    }
+    if (fabs(actualSize.width - target.size.width) <= 2.0 &&
+        fabs(actualSize.height - target.size.height) <= 2.0) {
+        return target;
+    }
+    CGRect b = (container.size.width > 0 && container.size.height > 0) ? container : target;
+    CGFloat x = RZAlignAxis(target.origin.x, target.size.width,
+                            actualSize.width, b.origin.x, b.size.width);
+    CGFloat y = RZAlignAxis(target.origin.y, target.size.height,
+                            actualSize.height, b.origin.y, b.size.height);
+    return CGRectMake(x, y, actualSize.width, actualSize.height);
+}
