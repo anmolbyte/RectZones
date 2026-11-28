@@ -860,6 +860,7 @@ static CGWindowID RZWindowID(AXUIElementRef win) {
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, RZWindowRecord *> *records;
 + (instancetype)shared;
 - (void)recordPreSnapFrame:(CGRect)cur snappedFrame:(CGRect)target forWindow:(AXUIElementRef)win;
+- (void)updateSettledSnappedFrame:(CGRect)actual forWindow:(AXUIElementRef)win;
 - (RZWindowRecord *)recordForWindow:(AXUIElementRef)win;
 - (void)markUnsnappedForWindow:(AXUIElementRef)win;
 - (void)removeRecordForWindow:(AXUIElementRef)win;
@@ -887,16 +888,20 @@ static CGWindowID RZWindowID(AXUIElementRef win) {
         rec.snappedRect = target;
         rec.timestamp = CFAbsoluteTimeGetCurrent();
         self.records[@(wid)] = rec;
-        RZLog(@"windowHistory: recorded pre-snap frame (%.0f,%.0f,%.0f,%.0f) for wid=%u",
-              cur.origin.x, cur.origin.y, cur.size.width, cur.size.height, (unsigned int)wid);
+        RZLog(@"windowHistory: recorded pre=(%.0f,%.0f,%.0f,%.0f) snapped=(%.0f,%.0f,%.0f,%.0f) for wid=%u",
+              cur.origin.x, cur.origin.y, cur.size.width, cur.size.height,
+              target.origin.x, target.origin.y, target.size.width, target.size.height,
+              (unsigned int)wid);
     } else {
         BOOL isSnappedSize = (rec.snappedRect.size.width > 0 &&
                               fabs(cur.size.width - rec.snappedRect.size.width) < 25.0 &&
                               fabs(cur.size.height - rec.snappedRect.size.height) < 25.0);
         if (!isSnappedSize && cur.size.width >= 100 && cur.size.height >= 100) {
             rec.restoreRect = cur;
-            RZLog(@"windowHistory: updated restore frame (%.0f,%.0f,%.0f,%.0f) for wid=%u",
-                  cur.origin.x, cur.origin.y, cur.size.width, cur.size.height, (unsigned int)wid);
+            RZLog(@"windowHistory: updated restore=(%.0f,%.0f,%.0f,%.0f) snapped=(%.0f,%.0f,%.0f,%.0f) for wid=%u",
+                  cur.origin.x, cur.origin.y, cur.size.width, cur.size.height,
+                  target.origin.x, target.origin.y, target.size.width, target.size.height,
+                  (unsigned int)wid);
         }
         rec.snappedRect = target;
         rec.timestamp = CFAbsoluteTimeGetCurrent();
@@ -908,6 +913,20 @@ static CGWindowID RZWindowID(AXUIElementRef win) {
             if (now - self.records[k].timestamp > 86400.0) [stale addObject:k];
         }
         [self.records removeObjectsForKeys:stale];
+    }
+}
+
+- (void)updateSettledSnappedFrame:(CGRect)actual forWindow:(AXUIElementRef)win {
+    CGWindowID wid = RZWindowID(win);
+    if (!wid) return;
+    RZWindowRecord *rec = self.records[@(wid)];
+    if (!rec || rec.snappedRect.size.width <= 0) return;
+    if (fabs(actual.size.width - rec.snappedRect.size.width) > 4.0 ||
+        fabs(actual.size.height - rec.snappedRect.size.height) > 4.0) {
+        rec.snappedRect = actual;
+        rec.timestamp = CFAbsoluteTimeGetCurrent();
+        RZLog(@"windowHistory: settled snapped=(%.0f,%.0f,%.0f,%.0f) for wid=%u",
+              actual.origin.x, actual.origin.y, actual.size.width, actual.size.height, (unsigned int)wid);
     }
 }
 
@@ -947,6 +966,16 @@ static void RZSnapWindowAndRecord(AXUIElementRef win, CGRect targetCG) {
     CGRect snapped = RZWindowFrameGet(win, &actualFrame) ? actualFrame : targetCG;
     if (hasPre) {
         [RZWindowHistory.shared recordPreSnapFrame:preFrame snappedFrame:snapped forWindow:win];
+        // Apps like SwiftUI System Settings may finish clamping/relayout asynchronously
+        // after AXSize returns; re-read briefly later so unsnap matches the settled size.
+        CFRetain(win);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            CGRect settled = CGRectZero;
+            if (RZWindowFrameGet(win, &settled)) {
+                [RZWindowHistory.shared updateSettledSnappedFrame:settled forWindow:win];
+            }
+            CFRelease(win);
+        });
     }
 }
 
@@ -1236,16 +1265,35 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
                 }
             }
 
-            // Restore pre-snap size when unsnapping (dragging away from a snapped edge)
-            if (self.windowMoving && self.titleGrab && !self.triggerDown &&
+            // Restore pre-snap size when unsnapping (dragging away from a snapped edge).
+            // Allow unified toolbars/draggable headers (>42px) whenever windowMoving is
+            // confirmed and the window's size hasn't changed (not a manual border resize).
+            if (self.windowMoving && !self.triggerDown &&
                 !self.unsnapDone && [RZStore.shared restoreOnUnsnap] && self.window) {
                 RZWindowRecord *rec = [RZWindowHistory.shared recordForWindow:self.window];
-                if (rec && rec.restoreRect.size.width >= 100 && rec.restoreRect.size.height >= 100) {
+                if (rec && rec.restoreRect.size.width >= 100 && rec.restoreRect.size.height >= 100 &&
+                    rec.snappedRect.size.width > 0) {
+                    BOOL moveNotResize = self.titleGrab;
+                    if (!moveNotResize) {
+                        CGRect curSz = CGRectZero;
+                        if (RZWindowFrameGet(self.window, &curSz) &&
+                            fabs(curSz.size.width - self.initialWindowRect.size.width) <= 2.0 &&
+                            fabs(curSz.size.height - self.initialWindowRect.size.height) <= 2.0) {
+                            moveNotResize = YES;
+                        }
+                    }
                     BOOL isSnapped = (fabs(self.initialWindowRect.size.width - rec.snappedRect.size.width) <= 25.0 &&
                                       fabs(self.initialWindowRect.size.height - rec.snappedRect.size.height) <= 25.0);
                     BOOL sizeDiffers = (fabs(rec.restoreRect.size.width - self.initialWindowRect.size.width) > 20.0 ||
                                         fabs(rec.restoreRect.size.height - self.initialWindowRect.size.height) > 20.0);
-                    if (isSnapped && sizeDiffers) {
+                    if (!moveNotResize || !isSnapped) {
+                        RZLog(@"unsnap skipped: move=%d snapped=%d init=(%.0f,%.0f) recSnap=(%.0f,%.0f) restore=(%.0f,%.0f)",
+                              moveNotResize, isSnapped,
+                              self.initialWindowRect.size.width, self.initialWindowRect.size.height,
+                              rec.snappedRect.size.width, rec.snappedRect.size.height,
+                              rec.restoreRect.size.width, rec.restoreRect.size.height);
+                        self.unsnapDone = YES;
+                    } else if (sizeDiffers) {
                         NSScreen *scr = RZScreenAtCG(p) ?: NSScreen.mainScreen;
                         double minTopY = scr ? RZCGFromNS(scr.visibleFrame).origin.y : 0.0;
                         CGSize restoredSize = rec.restoreRect.size;
