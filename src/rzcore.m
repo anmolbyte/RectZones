@@ -586,6 +586,19 @@ NSMutableDictionary *RZSnappingConfigFromConfig(NSDictionary *cfg) {
                 out[k] = RZSanitizeEdgePoints(raw[k]);
             }
         }
+        NSDictionary *rawOrient = RZConfigValue(raw, @"displayOrientations", NSDictionary.class);
+        if (rawOrient) {
+            NSMutableDictionary *validOrient = [NSMutableDictionary dictionary];
+            for (NSString *dID in rawOrient) {
+                if (![dID isKindOfClass:NSString.class] || !dID.length) continue;
+                id v = rawOrient[dID];
+                if ([v isKindOfClass:NSString.class] &&
+                    ([v isEqualToString:@"landscape"] || [v isEqualToString:@"portrait"])) {
+                    validOrient[dID] = v;
+                }
+            }
+            if (validOrient.count > 0) out[@"displayOrientations"] = validOrient;
+        }
         NSDictionary *rawDisplays = RZConfigValue(raw, @"displays", NSDictionary.class);
         if (rawDisplays) {
             NSMutableDictionary *validDisplays = [NSMutableDictionary dictionary];
@@ -627,6 +640,22 @@ NSMutableDictionary *RZSnappingConfigFromConfig(NSDictionary *cfg) {
         }
     }
     return out;
+}
+
+BOOL RZEffectiveIsPortraitForDisplay(NSString *displayID,
+                                     BOOL detectedPortrait,
+                                     NSDictionary *snapConfig) {
+    if (displayID.length && [snapConfig isKindOfClass:NSDictionary.class]) {
+        NSDictionary *orient = snapConfig[@"displayOrientations"];
+        if ([orient isKindOfClass:NSDictionary.class]) {
+            id v = orient[displayID];
+            if ([v isKindOfClass:NSString.class]) {
+                if ([v isEqualToString:@"portrait"]) return YES;
+                if ([v isEqualToString:@"landscape"]) return NO;
+            }
+        }
+    }
+    return detectedPortrait;
 }
 
 NSMutableDictionary *RZSnappingConfigForDisplay(NSString *displayID,
@@ -765,7 +794,7 @@ NSMutableDictionary *RZZoneForArea(NSString *area,
                                                      : (sc[@"landscapeTop"] ?: @"maximize"));
         if (RZIsDisabledAction(action))           return nil;
         if ([action isEqualToString:@"custom"])   return RZCustomZoneForArea(area, sc, customW, customH);
-        if ([action isEqualToString:@"template"]) return RZTemplateZoneAtRatio(templateZones, 0.5, 0.0);
+        if ([action isEqualToString:@"template"]) return RZTemplateZoneAtRatio(templateZones, pointerRatioX, 0.0);
         NSMutableDictionary *z = RZZoneForCustomOrAction(action, nil);
         return z ?: (isPortrait ? RZZone(0, 0, 1, 0.5) : RZZone(0, 0, 1, 1));
     }
@@ -775,7 +804,7 @@ NSMutableDictionary *RZZoneForArea(NSString *area,
                                                         : (sc[@"landscapeBottom"] ?: @"thirds"));
         if (RZIsDisabledAction(action))           return nil;
         if ([action isEqualToString:@"custom"])   return RZCustomZoneForArea(area, sc, customW, customH);
-        if ([action isEqualToString:@"template"]) return RZTemplateZoneAtRatio(templateZones, 0.5, 1.0);
+        if ([action isEqualToString:@"template"]) return RZTemplateZoneAtRatio(templateZones, pointerRatioX, 1.0);
         NSMutableDictionary *z = RZZoneForCustomOrAction(action, nil);
         if (z) return z;
         if ([action isEqualToString:@"thirds"] || (!isPortrait && ![action isEqualToString:@"bottomHalf"])) {
@@ -921,12 +950,17 @@ NSDictionary *RZSnapZoneForPointer(NSPoint ns,
     if (!zone) return nil;
 
     NSString *kind = area;
-    if ([area isEqualToString:@"bottom"] && !isPortrait) {
-        if (rx < 0.20)       kind = @"b0";
-        else if (rx < 0.40)  kind = @"b01";
-        else if (rx <= 0.60) kind = @"b1";
-        else if (rx < 0.80)  kind = @"b12";
-        else                 kind = @"b2";
+    if ([area isEqualToString:@"bottom"]) {
+        NSDictionary *sc = snapConfig ?: RZDefaultSnappingConfig();
+        NSString *bottomAction = sc[@"bottom"] ?: (isPortrait ? (sc[@"portraitBottom"] ?: @"bottomHalf")
+                                                              : (sc[@"landscapeBottom"] ?: @"thirds"));
+        if ([bottomAction isEqualToString:@"thirds"]) {
+            if (rx < 0.20)       kind = @"b0";
+            else if (rx < 0.40)  kind = @"b01";
+            else if (rx <= 0.60) kind = @"b1";
+            else if (rx < 0.80)  kind = @"b12";
+            else                 kind = @"b2";
+        }
     }
 
     return @{@"zone": zone, @"kind": kind};

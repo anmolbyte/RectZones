@@ -329,13 +329,20 @@ static BOOL RZCloudSyncIsApplyingRemote(void);
     return [self findUUID:self.activeUUID] ?: self.templates[0];
 }
 
+- (BOOL)isPortraitForScreen:(NSScreen *)screen {
+    if (!screen) return NO;
+    return RZEffectiveIsPortraitForDisplay(RZDisplayIDForScreen(screen),
+                                           RZFrameIsPortrait(screen.frame),
+                                           self.snapping);
+}
+
 // The template a given display should use. Checks per-display overrides first,
 // then falls back to orientation default (portrait/landscape), then active.
 - (RZTemplate *)activeForScreen:(NSScreen *)screen {
     if (screen) {
         NSString *dispID = RZDisplayIDForScreen(screen);
         NSString *uuid = RZTemplateUUIDForDisplay(dispID,
-                                                  RZFrameIsPortrait(screen.frame),
+                                                  [self isPortraitForScreen:screen],
                                                   self.displayTemplates,
                                                   self.activeUUID,
                                                   self.activePortraitUUID);
@@ -349,7 +356,7 @@ static BOOL RZCloudSyncIsApplyingRemote(void);
 
 - (NSDictionary *)snappingForScreen:(NSScreen *)screen {
     NSString *dispID = screen ? RZDisplayIDForScreen(screen) : @"";
-    BOOL isPortrait = screen ? RZFrameIsPortrait(screen.frame) : NO;
+    BOOL isPortrait = [self isPortraitForScreen:screen];
     NSString *key = [NSString stringWithFormat:@"%@|%d", dispID ?: @"", isPortrait];
     [self.cacheLock lock];
     NSDictionary *cached = self.snappingCache[key];
@@ -766,7 +773,10 @@ static void RZDrawPreviewBox(NSRect bounds, NSColor *accent, NSString *style, CG
 static AXUIElementRef RZSystemWide(void) {
     static AXUIElementRef sw;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ sw = AXUIElementCreateSystemWide(); });
+    dispatch_once(&once, ^{
+        sw = AXUIElementCreateSystemWide();
+        if (sw) AXUIElementSetMessagingTimeout(sw, 0.2f);
+    });
     return sw;
 }
 
@@ -821,25 +831,90 @@ static BOOL RZWindowFrameGet(AXUIElementRef win, CGRect *out) {
     return YES;
 }
 
-static void RZSetWindowPosition(AXUIElementRef win, CGPoint pt) {
-    AXValueRef pv = AXValueCreate(kAXValueTypeCGPoint, &pt);
-    if (pv) {
-        AXUIElementSetAttributeValue(win, CFSTR("AXPosition"), pv);
-        CFRelease(pv);
+// Temporarily disable AXEnhancedUserInterface on the owning application
+// while performing AX resize/move writes (e.g. Gecko/Electron apps).
+static void RZWithAXWorkaround(AXUIElementRef win, float timeoutSec, void (^block)(void)) {
+    if (!win || !block) return;
+    AXUIElementSetMessagingTimeout(win, timeoutSec);
+
+    pid_t pid = 0;
+    AXUIElementRef appEl = NULL;
+    BOOL wasEnhanced = NO;
+
+    if (AXUIElementGetPid(win, &pid) == kAXErrorSuccess && pid > 0) {
+        appEl = AXUIElementCreateApplication(pid);
+        if (appEl) {
+            AXUIElementSetMessagingTimeout(appEl, timeoutSec);
+            CFTypeRef val = NULL;
+            if (AXUIElementCopyAttributeValue(appEl, CFSTR("AXEnhancedUserInterface"), &val) == kAXErrorSuccess && val) {
+                if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
+                    wasEnhanced = CFBooleanGetValue((CFBooleanRef)val);
+                }
+                CFRelease(val);
+            }
+            if (wasEnhanced) {
+                AXUIElementSetAttributeValue(appEl, CFSTR("AXEnhancedUserInterface"), kCFBooleanFalse);
+            }
+        }
+    }
+
+    block();
+
+    if (appEl) {
+        if (wasEnhanced) {
+            AXUIElementSetAttributeValue(appEl, CFSTR("AXEnhancedUserInterface"), kCFBooleanTrue);
+        }
+        CFRelease(appEl);
     }
 }
 
+static void RZSetWindowPosition(AXUIElementRef win, CGPoint pt) {
+    RZWithAXWorkaround(win, 0.5f, ^{
+        AXValueRef pv = AXValueCreate(kAXValueTypeCGPoint, &pt);
+        if (pv) {
+            AXUIElementSetAttributeValue(win, CFSTR("AXPosition"), pv);
+            CFRelease(pv);
+        }
+    });
+}
+
+static BOOL RZWindowIsResizable(AXUIElementRef win) {
+    Boolean settable = false;
+    if (AXUIElementIsAttributeSettable(win, CFSTR("AXSize"), &settable) != kAXErrorSuccess) {
+        return YES;
+    }
+    return settable ? YES : NO;
+}
+
+static void RZSetWindowSize(AXUIElementRef win, CGSize sz) {
+    RZWithAXWorkaround(win, 0.5f, ^{
+        AXValueRef sv = AXValueCreate(kAXValueTypeCGSize, &sz);
+        if (sv) {
+            AXUIElementSetAttributeValue(win, CFSTR("AXSize"), sv);
+            CFRelease(sv);
+        }
+    });
+}
+
 static void RZSetWindowFrame(AXUIElementRef win, CGRect rect) {
-    CGPoint pt = rect.origin;
-    CGSize sz = rect.size;
-    AXValueRef pv = AXValueCreate(kAXValueTypeCGPoint, &pt);
-    AXValueRef sv = AXValueCreate(kAXValueTypeCGSize, &sz);
-    if (pv) AXUIElementSetAttributeValue(win, CFSTR("AXPosition"), pv);
-    if (sv) AXUIElementSetAttributeValue(win, CFSTR("AXSize"), sv);
-    // Some apps shift position on resize; write position once more
-    if (pv) AXUIElementSetAttributeValue(win, CFSTR("AXPosition"), pv);
-    if (pv) CFRelease(pv);
-    if (sv) CFRelease(sv);
+    RZWithAXWorkaround(win, 0.8f, ^{
+        CGPoint pt = rect.origin;
+        CGSize sz = rect.size;
+        AXValueRef pv = AXValueCreate(kAXValueTypeCGPoint, &pt);
+        AXValueRef sv = AXValueCreate(kAXValueTypeCGSize, &sz);
+        // Size -> Position -> Size prevents cross-display bounds/DPI clamping.
+        if (sv) AXUIElementSetAttributeValue(win, CFSTR("AXSize"), sv);
+        if (pv) AXUIElementSetAttributeValue(win, CFSTR("AXPosition"), pv);
+        if (sv) AXUIElementSetAttributeValue(win, CFSTR("AXSize"), sv);
+        // Only write position again if the resize shifted the origin.
+        CGRect check = CGRectZero;
+        if (pv && RZWindowFrameGet(win, &check) &&
+            (fabs(check.origin.x - pt.x) > 1.5 || fabs(check.origin.y - pt.y) > 1.5)) {
+            AXUIElementSetAttributeValue(win, CFSTR("AXPosition"), pv);
+        }
+        if (pv) CFRelease(pv);
+        if (sv) CFRelease(sv);
+    });
 }
 
 extern AXError _AXUIElementGetWindow(AXUIElementRef element, CGWindowID *outWindowID);
@@ -873,6 +948,7 @@ static CGWindowID RZWindowID(AXUIElementRef win) {
 - (uint64_t)currentGenerationForWindow:(AXUIElementRef)win;
 - (void)updateSettledSnappedFrame:(CGRect)actual forWindow:(AXUIElementRef)win generation:(uint64_t)gen;
 - (RZWindowRecord *)recordForWindow:(AXUIElementRef)win;
+- (void)setPendingUnsnapFrame:(CGRect)frame forWindow:(AXUIElementRef)win;
 - (void)markUnsnappedForWindow:(AXUIElementRef)win;
 - (void)removeRecordForWindow:(AXUIElementRef)win;
 @end
@@ -959,6 +1035,17 @@ static CGWindowID RZWindowID(AXUIElementRef win) {
     return self.records[@(wid)];
 }
 
+- (void)setPendingUnsnapFrame:(CGRect)frame forWindow:(AXUIElementRef)win {
+    CGWindowID wid = RZWindowID(win);
+    if (!wid) return;
+    RZWindowRecord *rec = self.records[@(wid)];
+    if (rec) {
+        rec.snappedRect = frame;
+        rec.snapGen = ++self.nextGen;
+        rec.timestamp = CFAbsoluteTimeGetCurrent();
+    }
+}
+
 - (void)markUnsnappedForWindow:(AXUIElementRef)win {
     CGWindowID wid = RZWindowID(win);
     if (!wid) return;
@@ -1006,37 +1093,57 @@ static void RZSnapWindowAndRecord(AXUIElementRef win, CGRect targetCG) {
     if (!win) return;
     CGRect preFrame = CGRectZero;
     BOOL hasPre = RZWindowFrameGet(win, &preFrame);
+    BOOL resizable = RZWindowIsResizable(win);
     RZSetWindowFrame(win, targetCG);
 
     CGRect containerCG = RZSnapContainerCG(targetCG);
     CGRect actualFrame = CGRectZero;
     CGRect snapped = targetCG;
+    BOOL sizeUnchanged = NO;
     if (RZWindowFrameGet(win, &actualFrame)) {
-        BOOL moved = NO;
-        snapped = RZAlignWindowIfConstrained(win, targetCG, actualFrame, containerCG, &moved);
-        if (moved) {
-            RZLog(@"snap align constrained: target=(%.0f,%.0f,%.0f,%.0f) actual=(%.0f,%.0f) -> (%.0f,%.0f)",
-                  targetCG.origin.x, targetCG.origin.y, targetCG.size.width, targetCG.size.height,
-                  actualFrame.size.width, actualFrame.size.height, snapped.origin.x, snapped.origin.y);
+        sizeUnchanged = hasPre && resizable &&
+            (fabs(actualFrame.size.width - preFrame.size.width) <= 2.0 &&
+             fabs(actualFrame.size.height - preFrame.size.height) <= 2.0) &&
+            (fabs(targetCG.size.width - preFrame.size.width) > 4.0 ||
+             fabs(targetCG.size.height - preFrame.size.height) > 4.0);
+        if (!sizeUnchanged) {
+            BOOL moved = NO;
+            snapped = RZAlignWindowIfConstrained(win, targetCG, actualFrame, containerCG, &moved);
+            if (moved) {
+                RZLog(@"snap align constrained: target=(%.0f,%.0f,%.0f,%.0f) actual=(%.0f,%.0f) -> (%.0f,%.0f)",
+                      targetCG.origin.x, targetCG.origin.y, targetCG.size.width, targetCG.size.height,
+                      actualFrame.size.width, actualFrame.size.height, snapped.origin.x, snapped.origin.y);
+            }
+        } else {
+            snapped = actualFrame;
         }
     }
 
     if (hasPre) {
         uint64_t snapGen = [RZWindowHistory.shared recordPreSnapFrame:preFrame snappedFrame:snapped forWindow:win];
         if (!snapGen) return;
-        // Apps like SwiftUI System Settings may finish clamping/relayout asynchronously
-        // after AXSize returns; re-read briefly later so alignment & unsnap match settled size.
         CFRetain(win);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        int64_t delayMs = sizeUnchanged ? 75 : 150;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayMs * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
             if ((NSEvent.pressedMouseButtons & 1) == 0 &&
                 [RZWindowHistory.shared currentGenerationForWindow:win] == snapGen) {
                 CGRect settled = CGRectZero;
                 if (RZWindowFrameGet(win, &settled)) {
-                    BOOL asyncClamped = (fabs(settled.size.width - snapped.size.width) > 2.0 ||
-                                         fabs(settled.size.height - snapped.size.height) > 2.0);
-                    BOOL nearOrigin = (fabs(settled.origin.x - snapped.origin.x) < 12.0 &&
-                                       fabs(settled.origin.y - snapped.origin.y) < 12.0);
-                    if (asyncClamped && nearOrigin) {
+                    BOOL stillUnresized = resizable &&
+                        (fabs(settled.size.width - targetCG.size.width) > 4.0 ||
+                         fabs(settled.size.height - targetCG.size.height) > 4.0) &&
+                        (fabs(settled.size.width - preFrame.size.width) <= 2.0 &&
+                         fabs(settled.size.height - preFrame.size.height) <= 2.0);
+                    if (stillUnresized) {
+                        RZLog(@"snap retry: resizable window ignored first AXSize, retrying frame");
+                        RZSetWindowFrame(win, targetCG);
+                        RZWindowFrameGet(win, &settled);
+                    }
+                    BOOL clamped = (fabs(settled.size.width - targetCG.size.width) > 2.0 ||
+                                    fabs(settled.size.height - targetCG.size.height) > 2.0);
+                    BOOL nearOrigin = (fabs(settled.origin.x - targetCG.origin.x) < 24.0 &&
+                                       fabs(settled.origin.y - targetCG.origin.y) < 24.0);
+                    if (clamped && (sizeUnchanged || nearOrigin)) {
                         settled = RZAlignWindowIfConstrained(win, targetCG, settled, containerCG, NULL);
                     }
                     [RZWindowHistory.shared updateSettledSnappedFrame:settled forWindow:win generation:snapGen];
@@ -1061,6 +1168,10 @@ static void RZSnapWindowAndRecord(AXUIElementRef win, CGRect targetCG) {
 @property (nonatomic) BOOL unsnapDone;
 @property (nonatomic) CGRect initialWindowRect;
 @property (nonatomic) CGFloat grabOffsetY;
+@property (nonatomic) CGFloat grabOffsetX;
+@property (nonatomic) CGSize targetUnsnapSize;
+@property (nonatomic) BOOL pendingDropUnsnap;
+@property (nonatomic) uint64_t dragSessionGen;
 @property (nonatomic) double grabRatioX;
 @property (nonatomic) NSInteger acquireAttempts;
 @property (nonatomic) CFAbsoluteTime lastAcquire;
@@ -1138,7 +1249,7 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
 - (void)start {
     if (_tap || !AXIsProcessTrusted()) return;
     CGEventMask mask = [self desiredEventMask];
-    CFMachPortRef t = CGEventTapCreate(kCGHIDEventTap, kCGHeadInsertEventTap, kCGEventTapOptionListenOnly,
+    CFMachPortRef t = CGEventTapCreate(kCGHIDEventTap, kCGTailAppendEventTap, kCGEventTapOptionListenOnly,
                                        mask, RZTapCB, (__bridge void *)self);
     if (!t) return;
     CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, t, 0);
@@ -1179,6 +1290,30 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
     self.cancelHovIndex = -1;
 }
 
+- (void)resetStaleDragState {
+    [self clearCancelGrace];
+    self.dragSessionGen++;
+    self.mouseDownFlag = NO;
+    self.dragging = NO;
+    self.windowMoving = NO;
+    self.titleGrab = NO;
+    self.isResizing = NO;
+    self.unsnapDone = NO;
+    self.pendingDropUnsnap = NO;
+    self.targetUnsnapSize = CGSizeZero;
+    [self.selected removeAllObjects];
+    self.hovScreen = nil;
+    self.hovIndex = -1;
+    if (self.overlayActive) {
+        self.overlayActive = NO;
+        dispatch_async(dispatch_get_main_queue(), ^{ [RZOverlay.shared hide]; });
+    }
+    if (self.snapActive || self.snapKind) {
+        [self clearSnap];
+    }
+    [self dropWindowRef];
+}
+
 - (BOOL)captureWindowAtPoint:(CGPoint)p {
     self.window = RZWindowAt(p);
     if (!self.window) {
@@ -1186,6 +1321,7 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
         if (app) {
             AXUIElementRef appEl = AXUIElementCreateApplication(app.processIdentifier);
             if (appEl) {
+                AXUIElementSetMessagingTimeout(appEl, 0.2f);
                 CFTypeRef fw = NULL;
                 if (AXUIElementCopyAttributeValue(appEl, CFSTR("AXFocusedWindow"), &fw) == kAXErrorSuccess && fw) {
                     CGRect fwRect = CGRectZero;
@@ -1200,6 +1336,7 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
         }
     }
     if (!self.window) return NO;
+    AXUIElementSetMessagingTimeout(self.window, 0.2f);
     CGRect wf;
     if (!RZWindowFrameGet(self.window, &wf)) {
         [self dropWindowRef];
@@ -1207,6 +1344,7 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
     }
     self.windowStart = wf.origin;
     self.initialWindowRect = wf;
+    self.grabOffsetX = p.x - wf.origin.x;
     self.grabOffsetY = p.y - wf.origin.y;
     self.grabRatioX = (wf.size.width > 0)
         ? MIN(MAX(0.0, (p.x - wf.origin.x) / wf.size.width), 1.0)
@@ -1222,6 +1360,9 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
 - (void)handleType:(CGEventType)type event:(CGEventRef)event {
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
         RZLog(@"event tap re-enabled (reason=%u)", (unsigned int)type);
+        if (self.mouseDownFlag || self.overlayActive || self.snapActive) {
+            [self resetStaleDragState];
+        }
         if (_tap) CGEventTapEnable(_tap, true);
         return;
     }
@@ -1268,24 +1409,19 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
             }
             break;
         case kCGEventLeftMouseDown:
-            [self clearCancelGrace];
+            [self resetStaleDragState];
             self.mouseDownFlag = YES;
-            self.dragging = NO;
             self.downPos = p;
             self.lastPointer = p;
-            self.windowMoving = NO;
-            self.titleGrab = NO;
-            self.isResizing = NO;
-            self.unsnapDone = NO;
             self.initialWindowRect = CGRectZero;
             self.grabOffsetY = 0;
+            self.grabOffsetX = 0;
             self.grabRatioX = 0.5;
             self.loggedInactive = NO;
             self.acquireAttempts = 0;
             self.lastAcquire = 0;
             self.lastPosProbe = 0;
             self.shownSnapRect = NSZeroRect;
-            [self dropWindowRef];
             if ([self captureWindowAtPoint:p]) {
                 if (self.triggerDown)
                     RZLog(@"mouseDown: window found pos=(%.0f,%.0f) titlebar=%d",
@@ -1365,59 +1501,46 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
                               rec.restoreRect.size.width, rec.restoreRect.size.height);
                         self.unsnapDone = YES;
                     } else if (sizeDiffers) {
-                        NSScreen *scr = RZScreenAtCG(p) ?: NSScreen.mainScreen;
-                        double minTopY = scr ? RZCGFromNS(scr.visibleFrame).origin.y : 0.0;
                         CGSize restoredSize = rec.restoreRect.size;
-                        CGRect restoredFrame = CGRectZero;
-                        CGPoint curAnchorP = p;
-                        BOOL sameWidth = (fabs(restoredSize.width - self.initialWindowRect.size.width) <= 4.0);
-                        if (sameWidth) {
-                            AXValueRef sv = AXValueCreate(kAXValueTypeCGSize, &restoredSize);
-                            if (sv) {
-                                AXUIElementSetAttributeValue(self.window, CFSTR("AXSize"), sv);
-                                CFRelease(sv);
-                            }
-                            CGRect curAfter;
-                            if (RZWindowFrameGet(self.window, &curAfter)) {
-                                restoredFrame = curAfter;
-                            } else {
-                                restoredFrame = RZUnsnapRestoredFrame(restoredSize, p,
-                                                                      self.grabRatioX, self.grabOffsetY,
-                                                                      minTopY);
-                            }
+                        CGFloat rightMargin = MIN(32.0, restoredSize.width * 0.15);
+                        BOOL grabFitsInRestored = (self.grabOffsetX <= restoredSize.width - rightMargin);
+
+                        // Never call AXPosition mid-drag: WindowServer holds the active drag
+                        // anchor and snaps the window back on the next mouse event.
+                        CGSize dragSize = restoredSize;
+                        if (!grabFitsInRestored) {
+                            dragSize.width = MIN(self.initialWindowRect.size.width,
+                                                 round(self.grabOffsetX + rightMargin));
+                            self.pendingDropUnsnap = YES;
                         } else {
-                            // Resize first, then re-read the live pointer so motion during the
-                            // target app's AX layout round-trip is not wiped out.
-                            AXValueRef sv = AXValueCreate(kAXValueTypeCGSize, &restoredSize);
-                            if (sv) {
-                                AXUIElementSetAttributeValue(self.window, CFSTR("AXSize"), sv);
-                                CFRelease(sv);
-                            }
-                            CGEventRef liveEv = CGEventCreate(NULL);
-                            if (liveEv) {
-                                curAnchorP = RZPointerPoint(CGEventGetLocation(liveEv));
-                                CFRelease(liveEv);
-                            }
-                            restoredFrame = RZUnsnapRestoredFrame(restoredSize, curAnchorP,
-                                                                  self.grabRatioX, self.grabOffsetY,
-                                                                  minTopY);
-                            RZSetWindowPosition(self.window, restoredFrame.origin);
-                            CGRect curAfter;
-                            if (RZWindowFrameGet(self.window, &curAfter)) {
-                                restoredFrame = curAfter;
-                            }
+                            self.pendingDropUnsnap = NO;
                         }
-                        RZLog(@"unsnap: p=(%.0f,%.0f) ratio=%.2f sameW=%d -> restoring window to (%.0f, %.0f, %.0f, %.0f)",
-                              curAnchorP.x, curAnchorP.y, self.grabRatioX, sameWidth,
-                              restoredFrame.origin.x, restoredFrame.origin.y,
-                              restoredFrame.size.width, restoredFrame.size.height);
+
+                        RZSetWindowSize(self.window, dragSize);
+                        CGRect curAfter = self.initialWindowRect;
+                        if (RZWindowFrameGet(self.window, &curAfter)) {
+                            self.initialWindowRect = curAfter;
+                        } else {
+                            self.initialWindowRect = CGRectMake(self.initialWindowRect.origin.x,
+                                                                self.initialWindowRect.origin.y,
+                                                                dragSize.width, dragSize.height);
+                        }
+                        self.targetUnsnapSize = restoredSize;
                         self.unsnapDone = YES;
-                        self.windowStart = restoredFrame.origin;
-                        self.downPos = curAnchorP;
-                        self.grabOffsetY = curAnchorP.y - restoredFrame.origin.y;
-                        self.initialWindowRect = restoredFrame;
-                        [RZWindowHistory.shared markUnsnappedForWindow:self.window];
+                        RZLog(@"unsnap: grabX=%.0f fits=%d dragSize=(%.0f,%.0f) target=(%.0f,%.0f)",
+                              self.grabOffsetX, grabFitsInRestored,
+                              dragSize.width, dragSize.height,
+                              restoredSize.width, restoredSize.height);
+                        if (self.pendingDropUnsnap) {
+                            [RZWindowHistory.shared setPendingUnsnapFrame:self.initialWindowRect forWindow:self.window];
+                        } else {
+                            [RZWindowHistory.shared markUnsnappedForWindow:self.window];
+                        }
+                    } else {
+                        self.unsnapDone = YES;
                     }
+                } else {
+                    self.unsnapDone = YES;
                 }
             }
 
@@ -1462,23 +1585,53 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
             self.mouseDownFlag = NO;
             self.dragging = NO;
             if (place) {
+                self.pendingDropUnsnap = NO;
+                self.targetUnsnapSize = CGSizeZero;
                 [self clearSnap];
                 [self endSessionPlacing:YES];
             } else if (snap) {
+                self.pendingDropUnsnap = NO;
+                self.targetUnsnapSize = CGSizeZero;
                 [self placeSnap];
             } else {
                 [self clearSnap];
-                if (self.unsnapDone && self.window) {
-                    CGRect cur;
-                    if (RZWindowFrameGet(self.window, &cur) &&
-                        (fabs(cur.size.width - self.initialWindowRect.size.width) > 10 ||
-                         fabs(cur.size.height - self.initialWindowRect.size.height) > 10)) {
-                        RZSetWindowFrame(self.window, CGRectMake(cur.origin.x, cur.origin.y,
-                                                                 self.initialWindowRect.size.width,
-                                                                 self.initialWindowRect.size.height));
-                    }
+                if (self.unsnapDone && self.window && self.targetUnsnapSize.width > 0) {
+                    AXUIElementRef dropWin = self.window;
+                    self.window = NULL;
+                    CGSize wantSize = self.targetUnsnapSize;
+                    BOOL needReanchor = self.pendingDropUnsnap;
+                    double grabRatio = self.grabRatioX;
+                    CGFloat grabY = self.grabOffsetY;
+                    CGPoint dropP = p;
+                    self.pendingDropUnsnap = NO;
+                    self.targetUnsnapSize = CGSizeZero;
+
+                    uint64_t gen = self.dragSessionGen;
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                        if (self.dragSessionGen == gen && (NSEvent.pressedMouseButtons & 1) == 0) {
+                            CGRect cur = CGRectZero;
+                            if (RZWindowFrameGet(dropWin, &cur)) {
+                                BOOL sizeMismatch = (fabs(cur.size.width - wantSize.width) > 4.0 ||
+                                                     fabs(cur.size.height - wantSize.height) > 4.0);
+                                if (needReanchor) {
+                                    NSScreen *scr = RZScreenAtCG(dropP) ?: NSScreen.screens.firstObject;
+                                    double minTopY = scr ? RZCGFromNS(scr.visibleFrame).origin.y : 0.0;
+                                    CGRect dst = RZUnsnapRestoredFrame(wantSize, dropP, grabRatio, grabY, minTopY);
+                                    dst.origin.y = cur.origin.y;
+                                    RZSetWindowFrame(dropWin, dst);
+                                    [RZWindowHistory.shared markUnsnappedForWindow:dropWin];
+                                } else if (sizeMismatch) {
+                                    RZSetWindowSize(dropWin, wantSize);
+                                }
+                            }
+                        }
+                        CFRelease(dropWin);
+                    });
+                } else {
+                    self.pendingDropUnsnap = NO;
+                    self.targetUnsnapSize = CGSizeZero;
+                    [self dropWindowRef];
                 }
-                [self dropWindowRef];
             }
             break;
         }
@@ -1604,7 +1757,7 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
     NSDictionary *res = RZSnapZoneForPointer(ns,
                                              screen.frame,
                                              screen.visibleFrame,
-                                             RZFrameIsPortrait(screen.frame),
+                                             [RZStore.shared isPortraitForScreen:screen],
                                              snapCfg,
                                              activeT.zones);
     if (!res) { [self clearSnap]; return; }
@@ -1669,14 +1822,18 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
     self.snapKind = nil;
     self.snapActive = NO;
     self.shownSnapRect = NSZeroRect;
+    uint64_t gen = self.dragSessionGen;
     CGRect targetCG = RZCGFromNS(RZPaddedNS(target));
     dispatch_async(dispatch_get_main_queue(), ^{
         [RZFootprint.shared hide];
-        if (win) {
-            RZLog(@"edge snap placed: %@", NSStringFromRect(target));
-            RZSnapWindowAndRecord(win, targetCG);
+        if (!win) return;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            if (self.dragSessionGen == gen && (NSEvent.pressedMouseButtons & 1) == 0) {
+                RZLog(@"edge snap placed: %@", NSStringFromRect(target));
+                RZSnapWindowAndRecord(win, targetCG);
+            }
             CFRelease(win);
-        }
+        });
     });
 }
 
@@ -1698,44 +1855,48 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
         self.cancelGraceUntil = CFAbsoluteTimeGetCurrent() + 0.12;
     }
 
-    self.overlayActive = NO;
-    [self.selected removeAllObjects];
-    self.hovScreen = nil;
-    self.hovIndex = -1;
-
+    uint64_t gen = self.dragSessionGen;
     dispatch_async(dispatch_get_main_queue(), ^{
         [RZOverlay.shared hide];
-        if (place && win) {
-            NSArray<NSScreen *> *screens = NSScreen.screens;
-            NSRect uni = NSZeroRect;
-            BOOL has = NO;
-            for (NSNumber *sid in sel) {
-                NSUInteger si = sid.unsignedIntegerValue;
-                if (si >= screens.count) continue;
-                NSArray *sz = [RZStore.shared activeForScreen:screens[si]].zones;
-                NSIndexSet *set = sel[sid];
-                for (NSUInteger i = set.firstIndex; i != NSNotFound; i = [set indexGreaterThanIndex:i]) {
-                    if (i >= sz.count) continue;
-                    NSRect r = RZZoneNSRect(sz[i], screens[si]);
-                    uni = has ? NSUnionRect(uni, r) : r;
-                    has = YES;
-                }
-            }
-            if (!has && hs) {
-                NSArray *hz = [RZStore.shared activeForScreen:hs].zones;
-                if (hi >= 0 && hi < (NSInteger)hz.count) {
-                    uni = RZZoneNSRect(hz[hi], hs);
-                    has = YES;
-                }
-            }
-            RZLog(@"dropped: place=%d selection=%@ target=%@", has,
-                  sel.count ? sel : @"(hover)", has ? NSStringFromRect(uni) : @"-");
-            if (has) {
-                CGRect targetCG = RZCGFromNS(RZPaddedNS(uni));
-                RZSnapWindowAndRecord(win, targetCG);
+        if (!place || !win) {
+            if (win) CFRelease(win);
+            return;
+        }
+        NSArray<NSScreen *> *screens = NSScreen.screens;
+        NSRect uni = NSZeroRect;
+        BOOL has = NO;
+        for (NSNumber *sid in sel) {
+            NSUInteger si = sid.unsignedIntegerValue;
+            if (si >= screens.count) continue;
+            NSArray *sz = [RZStore.shared activeForScreen:screens[si]].zones;
+            NSIndexSet *set = sel[sid];
+            for (NSUInteger i = set.firstIndex; i != NSNotFound; i = [set indexGreaterThanIndex:i]) {
+                if (i >= sz.count) continue;
+                NSRect r = RZZoneNSRect(sz[i], screens[si]);
+                uni = has ? NSUnionRect(uni, r) : r;
+                has = YES;
             }
         }
-        if (win) CFRelease(win);
+        if (!has && hs) {
+            NSArray *hz = [RZStore.shared activeForScreen:hs].zones;
+            if (hi >= 0 && hi < (NSInteger)hz.count) {
+                uni = RZZoneNSRect(hz[hi], hs);
+                has = YES;
+            }
+        }
+        RZLog(@"dropped: place=%d selection=%@ target=%@", has,
+              sel.count ? sel : @"(hover)", has ? NSStringFromRect(uni) : @"-");
+        if (!has) {
+            CFRelease(win);
+            return;
+        }
+        CGRect targetCG = RZCGFromNS(RZPaddedNS(uni));
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(20 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            if (self.dragSessionGen == gen && (NSEvent.pressedMouseButtons & 1) == 0) {
+                RZSnapWindowAndRecord(win, targetCG);
+            }
+            CFRelease(win);
+        });
     });
 }
 
@@ -1866,9 +2027,11 @@ static OSStatus RZHotKeyHandler(EventHandlerCallRef next, EventRef event, void *
     if (!app) return NULL;
     AXUIElementRef appEl = AXUIElementCreateApplication(app.processIdentifier);
     if (!appEl) return NULL;
+    AXUIElementSetMessagingTimeout(appEl, 0.5f);
     CFTypeRef win = NULL;
     AXUIElementCopyAttributeValue(appEl, CFSTR("AXFocusedWindow"), &win);
     CFRelease(appEl);
+    if (win) AXUIElementSetMessagingTimeout((AXUIElementRef)win, 0.5f);
     return (AXUIElementRef)win;
 }
 
@@ -3560,7 +3723,7 @@ static NSString *RZShortSnapLabel(NSString *action, NSDictionary *rect) {
     if (self.dragMode == RZScreenDragEdgeHandle && self.liveEdgeBars && self.dragBarIdx >= 0 &&
         self.dragBarIdx < (NSInteger)self.liveEdgeBars.count) {
         BOOL horiz = ([self.dragEdge isEqualToString:@"top"] || [self.dragEdge isEqualToString:@"bottom"]);
-        CGFloat cornerX = 29.0, cornerY = 24.0;
+        CGFloat cornerX = 33.5, cornerY = 27.5;
         CGFloat trackStart = horiz ? (NSMinX(sr) + cornerX) : (NSMinY(sr) + cornerY);
         CGFloat trackLen = MAX(10.0, horiz ? (sr.size.width - 2.0 * cornerX) : (sr.size.height - 2.0 * cornerY));
         double t = (((horiz ? p.x : p.y) - trackStart) / trackLen);
@@ -3786,6 +3949,7 @@ static NSArray<NSArray<NSString *> *> *RZOptionsForArea(NSString *area, BOOL isP
 @interface RZMonitorsUI ()
 @property (nonatomic, strong) NSView *view;
 @property (nonatomic, strong) NSPopUpButton *targetPopup;
+@property (nonatomic, strong) NSSegmentedControl *orientationSeg;
 @property (nonatomic, strong) NSTextField *targetDescLabel;
 @property (nonatomic, strong) NSButton *revertButton;
 @property (nonatomic, strong) RZInteractiveScreenView *screenView;
@@ -3867,14 +4031,23 @@ static NSArray<NSArray<NSString *> *> *RZOptionsForArea(NSString *area, BOOL isP
     targetLbl.frame = NSMakeRect(padX, y + 2, 60, 20);
     [c addSubview:targetLbl];
 
-    self.targetPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(padX + 62, y, 368, 26) pullsDown:NO];
+    self.targetPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(padX + 62, y, 264, 26) pullsDown:NO];
     self.targetPopup.target = self;
     self.targetPopup.action = @selector(targetPopupChanged:);
     [c addSubview:self.targetPopup];
 
+    self.orientationSeg = [NSSegmentedControl segmentedControlWithLabels:@[@"Auto", @"Landscape", @"Portrait"]
+                                                            trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                                  target:self
+                                                                  action:@selector(orientationSegChanged:)];
+    self.orientationSeg.frame = NSMakeRect(padX + 332, y + 1, 192, 24);
+    self.orientationSeg.font = [NSFont systemFontOfSize:11];
+    self.orientationSeg.hidden = YES;
+    [c addSubview:self.orientationSeg];
+
     self.revertButton = [NSButton buttonWithTitle:@"Revert to Default" target:self action:@selector(revertClicked:)];
     self.revertButton.bezelStyle = NSBezelStyleRounded;
-    self.revertButton.frame = NSMakeRect(padX + 438, y - 1, 144, 26);
+    self.revertButton.frame = NSMakeRect(padX + 532, y - 1, 130, 26);
     self.revertButton.hidden = YES;
     [c addSubview:self.revertButton];
     y += 28;
@@ -4127,7 +4300,7 @@ static NSArray<NSArray<NSString *> *> *RZOptionsForArea(NSString *area, BOOL isP
         for (NSUInteger i = 0; i < screens.count; i++) {
             NSScreen *s = screens[i];
             NSString *dID = RZDisplayIDForScreen(s);
-            BOOL isPort = RZFrameIsPortrait(s.frame);
+            BOOL isPort = [RZStore.shared isPortraitForScreen:s];
             BOOL hasCustom = ([RZStore.shared customSnappingForDisplayID:dID] != nil);
             NSString *dName = RZDisplayNameForScreen(s, i);
             NSString *title = [NSString stringWithFormat:@"%@  %@%@ (%@ · %.0f×%.0f)",
@@ -4181,7 +4354,7 @@ static NSArray<NSArray<NSString *> *> *RZOptionsForArea(NSString *area, BOOL isP
         for (NSScreen *s in NSScreen.screens) {
             if ([RZDisplayIDForScreen(s) isEqualToString:self.selectedDisplayID]) {
                 matchedScreen = s;
-                isPort = RZFrameIsPortrait(s.frame);
+                isPort = [RZStore.shared isPortraitForScreen:s];
                 self.isPortrait = isPort;
                 break;
             }
@@ -4191,7 +4364,14 @@ static NSArray<NSArray<NSString *> *> *RZOptionsForArea(NSString *area, BOOL isP
     NSDictionary *eff = RZSnappingConfigForDisplay(self.selectedDisplayID, isPort, RZStore.shared.snapping);
     BOOL isCustom = isDisplay && [eff[@"isCustom"] boolValue];
 
+    self.orientationSeg.hidden = !isDisplay;
     if (isDisplay) {
+        NSDictionary *orientMap = RZStore.shared.snapping[@"displayOrientations"];
+        NSString *ov = [orientMap isKindOfClass:NSDictionary.class] ? orientMap[self.selectedDisplayID] : nil;
+        if ([ov isEqualToString:@"landscape"]) self.orientationSeg.selectedSegment = 1;
+        else if ([ov isEqualToString:@"portrait"]) self.orientationSeg.selectedSegment = 2;
+        else self.orientationSeg.selectedSegment = 0;
+
         self.revertButton.hidden = !isCustom;
         if (isCustom) {
             self.targetDescLabel.stringValue = @"Custom window snapping active for this display. Settings only apply to this monitor.";
@@ -4287,7 +4467,7 @@ static NSArray<NSArray<NSString *> *> *RZOptionsForArea(NSString *area, BOOL isP
             self.selectedDisplayID = s;
             for (NSScreen *scr in NSScreen.screens) {
                 if ([RZDisplayIDForScreen(scr) isEqualToString:s]) {
-                    self.isPortrait = RZFrameIsPortrait(scr.frame);
+                    self.isPortrait = [RZStore.shared isPortraitForScreen:scr];
                     break;
                 }
             }
@@ -4296,11 +4476,32 @@ static NSArray<NSArray<NSString *> *> *RZOptionsForArea(NSString *area, BOOL isP
     [self refresh];
 }
 
+- (void)orientationSegChanged:(NSSegmentedControl *)sender {
+    if (!self.selectedDisplayID.length) return;
+    NSInteger seg = sender.selectedSegment;
+    NSMutableDictionary *orient = [RZStore.shared.snapping[@"displayOrientations"] isKindOfClass:NSMutableDictionary.class]
+        ? RZStore.shared.snapping[@"displayOrientations"]
+        : ([RZStore.shared.snapping[@"displayOrientations"] isKindOfClass:NSDictionary.class]
+            ? [RZStore.shared.snapping[@"displayOrientations"] mutableCopy]
+            : [NSMutableDictionary dictionary]);
+    if (seg == 1)      orient[self.selectedDisplayID] = @"landscape";
+    else if (seg == 2) orient[self.selectedDisplayID] = @"portrait";
+    else               [orient removeObjectForKey:self.selectedDisplayID];
+
+    if (orient.count > 0) RZStore.shared.snapping[@"displayOrientations"] = orient;
+    else                  [RZStore.shared.snapping removeObjectForKey:@"displayOrientations"];
+
+    [RZStore.shared save];
+    [RZHotkeys.shared resetCycle];
+    [self refresh];
+    [gApp rebuildMenu];
+}
+
 - (void)selectDisplayID:(NSString *)dID {
     self.selectedDisplayID = dID;
     for (NSScreen *s in NSScreen.screens) {
         if ([RZDisplayIDForScreen(s) isEqualToString:dID]) {
-            self.isPortrait = RZFrameIsPortrait(s.frame);
+            self.isPortrait = [RZStore.shared isPortraitForScreen:s];
             break;
         }
     }
@@ -5114,10 +5315,15 @@ static NSString *RZCurrentDeviceName(void) {
     });
 }
 
-- (void)pushActiveConfig:(NSDictionary *)cfg completion:(void (^)(BOOL, NSString *))completion {
+- (NSData *)serializedSyncDataForConfig:(NSDictionary *)cfg error:(NSError **)outError {
     NSDictionary *snapshot = cfg ?: [RZStore.shared currentConfigDictionary];
     NSString *device = RZCurrentDeviceName();
     NSInteger scCount = MAX(1, (NSInteger)NSScreen.screens.count);
+    NSDictionary *wrapped = RZSetupDictionary(snapshot, @"RectZones Sync", device, scCount, NSDate.date);
+    return [NSJSONSerialization dataWithJSONObject:wrapped options:NSJSONWritingPrettyPrinted error:outError];
+}
+
+- (void)pushSerializedData:(NSData *)data completion:(void (^)(BOOL, NSString *))completion {
     dispatch_async(self.queue, ^{
         if (![self isAvailable]) {
             if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, @"iCloud Drive is unavailable."); });
@@ -5129,8 +5335,6 @@ static NSString *RZCurrentDeviceName(void) {
             if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, msg); });
             return;
         }
-        NSDictionary *wrapped = RZSetupDictionary(snapshot, @"RectZones Sync", device, scCount, NSDate.date);
-        NSData *data = [NSJSONSerialization dataWithJSONObject:wrapped options:NSJSONWritingPrettyPrinted error:&err];
         BOOL ok = data ? RZWriteCoordinatedData([self activeConfigURL], data, &err) : NO;
         if (ok) {
             [self recordSyncTimestamp];
@@ -5141,6 +5345,17 @@ static NSString *RZCurrentDeviceName(void) {
     });
 }
 
+- (void)pushActiveConfig:(NSDictionary *)cfg completion:(void (^)(BOOL, NSString *))completion {
+    NSError *serErr = nil;
+    NSData *data = [self serializedSyncDataForConfig:cfg error:&serErr];
+    if (!data) {
+        NSString *msg = serErr.localizedDescription ?: @"Failed to serialize settings.";
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, msg); });
+        return;
+    }
+    [self pushSerializedData:data completion:completion];
+}
+
 - (void)pullActiveConfigWithCompletion:(void (^)(BOOL, NSString *))completion {
     dispatch_async(self.queue, ^{
         if (![self isAvailable]) {
@@ -5148,11 +5363,11 @@ static NSString *RZCurrentDeviceName(void) {
             return;
         }
         NSURL *url = [self activeConfigURL];
-        [NSFileManager.defaultManager startDownloadingUbiquitousItemAtURL:url error:nil];
-        if (![NSFileManager.defaultManager fileExistsAtPath:url.path]) {
+        if (![self remoteConfigFilePresent]) {
             if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, @"No saved settings found in iCloud Drive."); });
             return;
         }
+        [NSFileManager.defaultManager startDownloadingUbiquitousItemAtURL:url error:nil];
         NSError *err = nil;
         NSData *data = RZReadCoordinatedData(url, &err);
         id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:&err] : nil;
@@ -5175,30 +5390,31 @@ static NSString *RZCurrentDeviceName(void) {
     }
     NSString *localPath = [RZStore.shared path];
     dispatch_async(self.queue, ^{
-        if (![self isAvailable]) {
+        if (![self isAvailable] || ![self remoteConfigFilePresent]) {
             if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
             return;
         }
         NSURL *url = [self activeConfigURL];
         [NSFileManager.defaultManager startDownloadingUbiquitousItemAtURL:url error:nil];
-        if (![NSFileManager.defaultManager fileExistsAtPath:url.path]) {
-            if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
-            return;
-        }
-        NSDictionary *cloudAttrs = [NSFileManager.defaultManager attributesOfItemAtPath:url.path error:nil];
-        NSDictionary *localAttrs = [NSFileManager.defaultManager attributesOfItemAtPath:localPath error:nil];
-        NSDate *cloudMod = cloudAttrs[NSFileModificationDate];
-        NSDate *localMod = localAttrs[NSFileModificationDate];
-        if (cloudMod && (!localMod || [cloudMod timeIntervalSinceDate:localMod] > 2.0)) {
-            NSData *data = RZReadCoordinatedData(url, nil);
-            id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-            if ([parsed isKindOfClass:NSDictionary.class]) {
-                [self applyConfigAndRefreshUI:(NSDictionary *)parsed markRemote:YES];
-                [self recordSyncTimestamp];
-                RZLog(@"cloud: synced newer config from iCloud Drive");
-                if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(YES); });
-                return;
+        NSFileCoordinator *coord = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+        __block NSData *newerData = nil;
+        NSError *coordErr = nil;
+        [coord coordinateReadingItemAtURL:url options:NSFileCoordinatorReadingWithoutChanges error:&coordErr byAccessor:^(NSURL *newURL) {
+            NSDictionary *cloudAttrs = [NSFileManager.defaultManager attributesOfItemAtPath:newURL.path error:nil];
+            NSDictionary *localAttrs = [NSFileManager.defaultManager attributesOfItemAtPath:localPath error:nil];
+            NSDate *cloudMod = cloudAttrs[NSFileModificationDate];
+            NSDate *localMod = localAttrs[NSFileModificationDate];
+            if (cloudMod && (!localMod || [cloudMod timeIntervalSinceDate:localMod] > 2.0)) {
+                newerData = [NSData dataWithContentsOfURL:newURL options:0 error:nil];
             }
+        }];
+        id parsed = newerData ? [NSJSONSerialization JSONObjectWithData:newerData options:0 error:nil] : nil;
+        if ([parsed isKindOfClass:NSDictionary.class]) {
+            [self applyConfigAndRefreshUI:(NSDictionary *)parsed markRemote:YES];
+            [self recordSyncTimestamp];
+            RZLog(@"cloud: synced newer config from iCloud Drive");
+            if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(YES); });
+            return;
         }
         if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(NO); });
     });
@@ -5206,6 +5422,10 @@ static NSString *RZCurrentDeviceName(void) {
 
 - (void)scheduleAutoPushWithConfig:(NSDictionary *)cfg {
     if (![self isAutoSyncEnabled] || self.applyingRemote || !cfg) return;
+    // Snapshot on the calling (main) thread so background writes never
+    // enumerate live mutable RZStore collections.
+    NSData *payload = [self serializedSyncDataForConfig:cfg error:nil];
+    if (!payload) return;
     NSInteger gen = 0;
     @synchronized(self) {
         gen = ++self.pushGen;
@@ -5214,7 +5434,7 @@ static NSString *RZCurrentDeviceName(void) {
         NSInteger latest = 0;
         @synchronized(self) { latest = self.pushGen; }
         if (gen != latest) return;
-        [self pushActiveConfig:cfg completion:nil];
+        [self pushSerializedData:payload completion:nil];
     });
 }
 
@@ -5958,7 +6178,7 @@ static NSImage *RZMenuBarImage(BOOL trusted) {
         for (NSUInteger i = 0; i < screens.count; i++) {
             NSScreen *s = screens[i];
             NSString *dName = RZDisplayNameForScreen(s, i);
-            NSString *orient = RZFrameIsPortrait(s.frame) ? @"Portrait" : @"Landscape";
+            NSString *orient = [RZStore.shared isPortraitForScreen:s] ? @"Portrait" : @"Landscape";
             NSString *title = [NSString stringWithFormat:@"  %@ (%@)", dName, orient];
             NSMenuItem *dItem = [[NSMenuItem alloc] initWithTitle:title action:@selector(displayMenuItemClicked:) keyEquivalent:@""];
             dItem.target = self;

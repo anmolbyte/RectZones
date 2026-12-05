@@ -934,6 +934,27 @@ static void test_constrained_alignment(void) {
 
 #pragma mark -
 
+static void test_display_orientation_override(void) {
+    NSDictionary *cfg = @{
+        @"displayOrientations": @{
+            @"disp-1": @"portrait",
+            @"disp-2": @"landscape",
+            @"disp-bad": @"invalid"
+        }
+    };
+    ok(!RZEffectiveIsPortraitForDisplay(@"disp-auto", NO, cfg), "auto falls back to detected NO");
+    ok(RZEffectiveIsPortraitForDisplay(@"disp-auto", YES, cfg), "auto falls back to detected YES");
+    ok(RZEffectiveIsPortraitForDisplay(@"disp-1", NO, cfg), "portrait override wins over detected NO");
+    ok(!RZEffectiveIsPortraitForDisplay(@"disp-2", YES, cfg), "landscape override wins over detected YES");
+    ok(!RZEffectiveIsPortraitForDisplay(@"disp-bad", NO, cfg), "invalid override falls back to detected");
+
+    NSDictionary *norm = RZSnappingConfigFromConfig(@{@"snapping": cfg});
+    NSDictionary *normOrient = norm[@"displayOrientations"];
+    ok(normOrient.count == 2, "normalization keeps valid displayOrientations and drops invalid");
+    ok([normOrient[@"disp-1"] isEqualToString:@"portrait"], "disp-1 preserved");
+    ok([normOrient[@"disp-2"] isEqualToString:@"landscape"], "disp-2 preserved");
+}
+
 int main(void) {
     @autoreleasepool {
         test_zone_rects();
@@ -947,6 +968,7 @@ int main(void) {
         test_custom_rects_and_edge_points();
         test_cloud_setups();
         test_constrained_alignment();
+        test_display_orientation_override();
 
         printf("\n%d checks, %d failed\n", gChecks, gFails);
         if (gFails) { printf("FAILED\n"); return 1; }

@@ -192,6 +192,13 @@ NSArray<NSMutableDictionary *> *RZEffectiveEdgeBarsForEdge(NSString *edge,
 NSMutableDictionary *RZTemplateZoneAtRatio(NSArray *zones, double rx, double ry);
 
 // Resolves effective snapping configuration for a given displayID.
+// Returns YES if displayID should be treated as portrait, honoring any explicit
+// override in snapConfig[@"displayOrientations"] ("portrait" / "landscape")
+// before falling back to detectedPortrait.
+BOOL RZEffectiveIsPortraitForDisplay(NSString *displayID,
+                                     BOOL detectedPortrait,
+                                     NSDictionary *snapConfig);
+
 // If displayID has an entry in snapConfig[@"displays"], its settings override
 // the orientation defaults (portrait* or landscape*).
 NSMutableDictionary *RZSnappingConfigForDisplay(NSString *displayID,
