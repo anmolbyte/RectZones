@@ -155,7 +155,15 @@ NSMutableDictionary *RZShortcutsFromConfig(NSDictionary *cfg) {
     NSMutableDictionary *out = [NSMutableDictionary dictionary];
     NSDictionary *sc = RZConfigValue(cfg, @"shortcuts", NSDictionary.class);
     if (sc) {
-        [out addEntriesFromDictionary:sc];
+        for (id key in sc) {
+            id entry = sc[key];
+            if ([key isKindOfClass:NSString.class] && [(NSString *)key length] > 0 &&
+                [entry isKindOfClass:NSDictionary.class] &&
+                [entry[@"key"] isKindOfClass:NSNumber.class] &&
+                [entry[@"mods"] isKindOfClass:NSNumber.class]) {
+                out[key] = @{@"key": entry[@"key"], @"mods": entry[@"mods"]};
+            }
+        }
     } else {
         [out addEntriesFromDictionary:RZDefaultShortcuts()];
     }

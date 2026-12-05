@@ -29,13 +29,25 @@ static void RZTrimLogFile(const char *path, size_t maxBytes, size_t keepBytes) {
     [tail writeToFile:@(path) atomically:YES];
 }
 
+static NSString *RZLogFilePath(void) {
+    static NSString *path;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Logs"];
+        [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+        path = [dir stringByAppendingPathComponent:@"RectZones.log"];
+    });
+    return path;
+}
+
 static void RZLog(NSString *fmt, ...) {
     static NSLock *logLock;
+    static FILE *logFile = NULL;
     static NSInteger logCount = 0;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         logLock = [NSLock new];
-        RZTrimLogFile("/tmp/rectzones.log", 512 * 1024, 128 * 1024);
+        RZTrimLogFile(RZLogFilePath().UTF8String, 512 * 1024, 128 * 1024);
     });
     va_list ap;
     va_start(ap, fmt);
@@ -44,12 +56,13 @@ static void RZLog(NSString *fmt, ...) {
     [logLock lock];
     if (++logCount >= 500) {
         logCount = 0;
-        RZTrimLogFile("/tmp/rectzones.log", 1024 * 1024, 192 * 1024);
+        if (logFile) { fclose(logFile); logFile = NULL; }
+        RZTrimLogFile(RZLogFilePath().UTF8String, 1024 * 1024, 192 * 1024);
     }
-    FILE *f = fopen("/tmp/rectzones.log", "a");
-    if (f) {
-        fprintf(f, "%s %s\n", RZLogTimestamp(NSDate.date).UTF8String, s.UTF8String);
-        fclose(f);
+    if (!logFile) logFile = fopen(RZLogFilePath().UTF8String, "a");
+    if (logFile) {
+        fprintf(logFile, "%s %s\n", RZLogTimestamp(NSDate.date).UTF8String, s.UTF8String);
+        fflush(logFile);
     }
     [logLock unlock];
 }
@@ -80,12 +93,40 @@ static NSMutableDictionary<NSNumber *, NSString *> *RZDisplayIDCache(NSLock **ou
     return cache;
 }
 
+static NSLock *RZScreenCacheLock(void) {
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSLock new]; });
+    return lock;
+}
+
+static NSArray<NSScreen *> *gRZCachedScreens = nil;
+static NSArray<NSValue *> *gRZCachedFrames = nil;
+static CGFloat gRZCachedPrimaryHeight = 0;
+
 static void RZInvalidateDisplayIDCache(void) {
     NSLock *lock = nil;
     NSMutableDictionary *cache = RZDisplayIDCache(&lock);
     [lock lock];
     [cache removeAllObjects];
     [lock unlock];
+
+    NSLock *sLock = RZScreenCacheLock();
+    [sLock lock];
+    gRZCachedScreens = nil;
+    gRZCachedFrames = nil;
+    gRZCachedPrimaryHeight = 0;
+    [sLock unlock];
+}
+
+static void RZEnsureScreenCacheLocked(void) {
+    if (gRZCachedScreens) return;
+    NSArray<NSScreen *> *screens = NSScreen.screens;
+    NSMutableArray<NSValue *> *frames = [NSMutableArray arrayWithCapacity:screens.count];
+    for (NSScreen *s in screens) [frames addObject:[NSValue valueWithRect:s.frame]];
+    gRZCachedScreens = [screens copy];
+    gRZCachedFrames = [frames copy];
+    gRZCachedPrimaryHeight = screens.count ? NSMaxY(screens.firstObject.frame) : 0;
 }
 
 static NSString *RZDisplayIDForScreen(NSScreen *screen) {
@@ -312,10 +353,19 @@ static BOOL RZCloudSyncIsApplyingRemote(void);
 // Reading the file is this class's job; making sense of what came out of it is
 // rzcore's, so that a mangled config can be tested without one on disk.
 - (void)load {
-    NSData *data = [NSData dataWithContentsOfFile:[self path]];
-    id parsed = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    NSString *p = [self path];
+    BOOL exists = [NSFileManager.defaultManager fileExistsAtPath:p];
+    NSData *data = exists ? [NSData dataWithContentsOfFile:p] : nil;
+    NSError *err = nil;
+    id parsed = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:&err] : nil;
     NSDictionary *cfg = [parsed isKindOfClass:NSDictionary.class] ? parsed : nil;
-    [self applyConfigDictionary:cfg save:YES];
+    if (exists && data.length && !cfg) {
+        RZLog(@"config.json could not be parsed (%@); running on defaults without overwriting file",
+              err.localizedDescription ?: @"invalid JSON");
+    }
+    // Only write initial defaults when no config file exists yet; otherwise preserve
+    // config.json's modification timestamp so iCloud launch sync can compare dates.
+    [self applyConfigDictionary:cfg save:!exists];
     gRZStoreInitialized = YES;
 }
 
@@ -329,11 +379,13 @@ static BOOL RZCloudSyncIsApplyingRemote(void);
     return [self findUUID:self.activeUUID] ?: self.templates[0];
 }
 
+- (BOOL)isPortraitForDisplayID:(NSString *)dispID frame:(NSRect)frame {
+    return RZEffectiveIsPortraitForDisplay(dispID, RZFrameIsPortrait(frame), self.snapping);
+}
+
 - (BOOL)isPortraitForScreen:(NSScreen *)screen {
     if (!screen) return NO;
-    return RZEffectiveIsPortraitForDisplay(RZDisplayIDForScreen(screen),
-                                           RZFrameIsPortrait(screen.frame),
-                                           self.snapping);
+    return [self isPortraitForDisplayID:RZDisplayIDForScreen(screen) frame:screen.frame];
 }
 
 // The template a given display should use. Checks per-display overrides first,
@@ -341,8 +393,8 @@ static BOOL RZCloudSyncIsApplyingRemote(void);
 - (RZTemplate *)activeForScreen:(NSScreen *)screen {
     if (screen) {
         NSString *dispID = RZDisplayIDForScreen(screen);
-        NSString *uuid = RZTemplateUUIDForDisplay(dispID,
-                                                  [self isPortraitForScreen:screen],
+        BOOL isPort = [self isPortraitForDisplayID:dispID frame:screen.frame];
+        NSString *uuid = RZTemplateUUIDForDisplay(dispID, isPort,
                                                   self.displayTemplates,
                                                   self.activeUUID,
                                                   self.activePortraitUUID);
@@ -356,7 +408,7 @@ static BOOL RZCloudSyncIsApplyingRemote(void);
 
 - (NSDictionary *)snappingForScreen:(NSScreen *)screen {
     NSString *dispID = screen ? RZDisplayIDForScreen(screen) : @"";
-    BOOL isPortrait = [self isPortraitForScreen:screen];
+    BOOL isPortrait = screen ? [self isPortraitForDisplayID:dispID frame:screen.frame] : NO;
     NSString *key = [NSString stringWithFormat:@"%@|%d", dispID ?: @"", isPortrait];
     [self.cacheLock lock];
     NSDictionary *cached = self.snappingCache[key];
@@ -464,7 +516,12 @@ static CGEventFlags RZTriggerMask(void) {
 // CG/AX: origin at the primary screen's TOP-LEFT, y grows down. AppKit: BOTTOM-LEFT, y grows up.
 
 static CGFloat RZPrimaryHeight(void) {
-    return NSMaxY(NSScreen.screens.firstObject.frame);
+    NSLock *lock = RZScreenCacheLock();
+    [lock lock];
+    RZEnsureScreenCacheLocked();
+    CGFloat h = gRZCachedPrimaryHeight;
+    [lock unlock];
+    return h;
 }
 
 // These wrappers are the seam: each one reads the live system state — screen
@@ -481,10 +538,14 @@ static CGRect RZCGFromNS(NSRect r) {
 }
 
 static NSScreen *RZScreenAtCG(CGPoint p) {
-    NSArray<NSScreen *> *screens = NSScreen.screens;
-    NSMutableArray<NSValue *> *frames = [NSMutableArray arrayWithCapacity:screens.count];
-    for (NSScreen *s in screens) [frames addObject:[NSValue valueWithRect:s.frame]];
-    NSInteger i = RZScreenIndexAtPoint(RZNSFromCG(p), frames);
+    NSLock *lock = RZScreenCacheLock();
+    [lock lock];
+    RZEnsureScreenCacheLocked();
+    NSArray<NSScreen *> *screens = gRZCachedScreens;
+    NSArray<NSValue *> *frames = gRZCachedFrames;
+    CGFloat ph = gRZCachedPrimaryHeight;
+    [lock unlock];
+    NSInteger i = RZScreenIndexAtPoint(RZNSPointFromCG(p, ph), frames);
     return i < 0 ? nil : screens[(NSUInteger)i];
 }
 
@@ -808,6 +869,28 @@ static AXUIElementRef RZWindowAt(CGPoint p) {
     }
     if (cur) CFRelease(cur);
     return NULL;
+}
+
+static BOOL RZWindowIsSnappable(AXUIElementRef win) {
+    if (!win) return NO;
+    CFTypeRef fs = NULL;
+    if (AXUIElementCopyAttributeValue(win, CFSTR("AXFullScreen"), &fs) == kAXErrorSuccess && fs) {
+        BOOL isFS = (CFGetTypeID(fs) == CFBooleanGetTypeID()) && CFBooleanGetValue((CFBooleanRef)fs);
+        CFRelease(fs);
+        if (isFS) return NO;
+    }
+    CFTypeRef sub = NULL;
+    if (AXUIElementCopyAttributeValue(win, CFSTR("AXSubrole"), &sub) == kAXErrorSuccess && sub) {
+        BOOL blocked = (CFGetTypeID(sub) == CFStringGetTypeID()) &&
+            (CFEqual(sub, CFSTR("AXFloatingWindow")) ||
+             CFEqual(sub, CFSTR("AXSystemFloatingWindow")) ||
+             CFEqual(sub, CFSTR("AXSheet")) ||
+             CFEqual(sub, CFSTR("AXDrawer")) ||
+             CFEqual(sub, CFSTR("AXPopover")));
+        CFRelease(sub);
+        if (blocked) return NO;
+    }
+    return YES;
 }
 
 static BOOL RZWindowPos(AXUIElementRef win, CGPoint *out) {
@@ -1315,6 +1398,7 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
 }
 
 - (BOOL)captureWindowAtPoint:(CGPoint)p {
+    [self dropWindowRef];
     self.window = RZWindowAt(p);
     if (!self.window) {
         NSRunningApplication *app = NSWorkspace.sharedWorkspace.frontmostApplication;
@@ -1337,6 +1421,10 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
     }
     if (!self.window) return NO;
     AXUIElementSetMessagingTimeout(self.window, 0.2f);
+    if (!RZWindowIsSnappable(self.window)) {
+        [self dropWindowRef];
+        return NO;
+    }
     CGRect wf;
     if (!RZWindowFrameGet(self.window, &wf)) {
         [self dropWindowRef];
@@ -1456,20 +1544,18 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
             // Is the window actually moving? Continuous AX check when titlebar or trigger
             // is held; throttled to 20 Hz for non-titlebar drags (avoids AX IPC per pixel
             // during normal text selection / canvas dragging).
+            // Throttle AXPosition polling (~60 Hz for titlebar/trigger drags, 20 Hz otherwise)
             if (!self.windowMoving && self.window) {
-                BOOL pollNow = self.titleGrab || self.triggerDown;
-                if (!pollNow) {
-                    CFAbsoluteTime nowT = CFAbsoluteTimeGetCurrent();
-                    if (nowT - self.lastPosProbe >= 0.05) {
-                        self.lastPosProbe = nowT;
-                        pollNow = YES;
+                CFAbsoluteTime nowT = CFAbsoluteTimeGetCurrent();
+                double interval = (self.titleGrab || self.triggerDown) ? 0.016 : 0.05;
+                if (nowT - self.lastPosProbe >= interval) {
+                    self.lastPosProbe = nowT;
+                    CGPoint now;
+                    if (RZWindowPos(self.window, &now) &&
+                        (fabs(now.x - self.windowStart.x) > 1 || fabs(now.y - self.windowStart.y) > 1)) {
+                        self.windowMoving = YES;
+                        RZLog(@"window is moving (AX confirmed)");
                     }
-                }
-                CGPoint now;
-                if (pollNow && RZWindowPos(self.window, &now) &&
-                    (fabs(now.x - self.windowStart.x) > 1 || fabs(now.y - self.windowStart.y) > 1)) {
-                    self.windowMoving = YES;
-                    RZLog(@"window is moving (AX confirmed)");
                 }
             }
 
@@ -1516,26 +1602,29 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
                             self.pendingDropUnsnap = NO;
                         }
 
-                        RZSetWindowSize(self.window, dragSize);
-                        CGRect curAfter = self.initialWindowRect;
-                        if (RZWindowFrameGet(self.window, &curAfter)) {
-                            self.initialWindowRect = curAfter;
-                        } else {
-                            self.initialWindowRect = CGRectMake(self.initialWindowRect.origin.x,
-                                                                self.initialWindowRect.origin.y,
-                                                                dragSize.width, dragSize.height);
-                        }
+                        self.initialWindowRect = CGRectMake(self.initialWindowRect.origin.x,
+                                                            self.initialWindowRect.origin.y,
+                                                            dragSize.width, dragSize.height);
                         self.targetUnsnapSize = restoredSize;
                         self.unsnapDone = YES;
-                        RZLog(@"unsnap: grabX=%.0f fits=%d dragSize=(%.0f,%.0f) target=(%.0f,%.0f)",
-                              self.grabOffsetX, grabFitsInRestored,
-                              dragSize.width, dragSize.height,
-                              restoredSize.width, restoredSize.height);
                         if (self.pendingDropUnsnap) {
                             [RZWindowHistory.shared setPendingUnsnapFrame:self.initialWindowRect forWindow:self.window];
                         } else {
                             [RZWindowHistory.shared markUnsnappedForWindow:self.window];
                         }
+
+                        AXUIElementRef unsnapWin = (AXUIElementRef)CFRetain(self.window);
+                        uint64_t unsnapGen = self.dragSessionGen;
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            if (self.dragSessionGen == unsnapGen && self.mouseDownFlag) {
+                                RZSetWindowSize(unsnapWin, dragSize);
+                            }
+                            CFRelease(unsnapWin);
+                        });
+                        RZLog(@"unsnap: grabX=%.0f fits=%d dragSize=(%.0f,%.0f) target=(%.0f,%.0f)",
+                              self.grabOffsetX, grabFitsInRestored,
+                              dragSize.width, dragSize.height,
+                              restoredSize.width, restoredSize.height);
                     } else {
                         self.unsnapDone = YES;
                     }
@@ -1652,12 +1741,16 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
         if (self.overlayActive && !self.triggerDown) [self endSessionPlacing:NO];
         return;
     }
+    BOOL wasActive = self.overlayActive;
+    NSScreen *prevScreen = self.hovScreen;
+    NSInteger prevIndex = self.hovIndex;
+
     NSScreen *screen = RZScreenAtCG(p);
     RZTemplate *screenT = [RZStore.shared activeForScreen:screen];
-    if (!self.overlayActive) {
+    if (!wasActive) {
         RZLog(@"trigger drag started: screen '%@' (%@) using template '%@' (%lu zones)",
               screen.localizedName ?: @"Display",
-              (screen && RZFrameIsPortrait(screen.frame)) ? @"Portrait" : @"Landscape",
+              (screen && [RZStore.shared isPortraitForScreen:screen]) ? @"Portrait" : @"Landscape",
               screenT.name, (unsigned long)screenT.zones.count);
         CGPoint zoomCentre;
         double zoomFactor;
@@ -1666,12 +1759,11 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
                   zoomFactor, zoomCentre.x, zoomCentre.y, p.x, p.y);
         }
         self.logHover = -2;
-        [self clearSnap]; // trigger overlay takes priority: hide the edge footprint
+        [self clearSnap];
     }
     self.overlayActive = YES;
     NSInteger idx = -1;
-    NSArray *zones = [RZStore.shared activeForScreen:screen].zones;
-    if (screen) idx = RZZoneIndexAtCG(p, screen, zones);
+    if (screen) idx = RZZoneIndexAtCG(p, screen, screenT.zones);
     self.hovScreen = screen;
     self.hovIndex = idx;
 
@@ -1679,21 +1771,26 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
         self.logHover = idx;
         RZLog(@"hover: zone=%ld", (long)idx);
     }
+
+    BOOL selectionChanged = NO;
     if (screen && idx >= 0) {
         NSNumber *sid = @([NSScreen.screens indexOfObject:screen]);
-        // Every zone swept while the trigger is held joins the selection — no second
-        // modifier. Accumulation starts when the key goes down, so the path taken
-        // before that does not pollute the pick; releasing the key clears everything.
-        // Selection stays on one screen: crossing displays would union into a rect
-        // spanning both, which is never what the sweep meant.
         if (self.selected.count && !self.selected[sid]) {
             [self.selected removeAllObjects];
+            selectionChanged = YES;
             RZLog(@"selection reset: moved to screen %@", sid);
         }
         NSMutableIndexSet *set = self.selected[sid] ?: [NSMutableIndexSet indexSet];
-        if (![set containsIndex:(NSUInteger)idx]) RZLog(@"added: zone=%ld", (long)idx);
-        [set addIndex:(NSUInteger)idx];
-        self.selected[sid] = set;
+        if (![set containsIndex:(NSUInteger)idx]) {
+            RZLog(@"added: zone=%ld", (long)idx);
+            [set addIndex:(NSUInteger)idx];
+            self.selected[sid] = set;
+            selectionChanged = YES;
+        }
+    }
+
+    if (wasActive && !selectionChanged && screen == prevScreen && idx == prevIndex) {
+        return;
     }
 
     NSDictionary *sel = [self.selected copy];
@@ -1743,7 +1840,7 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
 // thirds (two-thirds between bands) · sides: halves.
 - (void)updateSnapWithMouse:(CGPoint)p {
     BOOL eligible = self.dragging && self.window && !self.overlayActive && !self.triggerDown &&
-                    !self.isResizing && (self.windowMoving || self.titleGrab);
+                    !self.isResizing && self.windowMoving;
     if (!eligible) {
         if (self.snapActive || self.snapKind) [self clearSnap];
         return;
@@ -1777,10 +1874,24 @@ static CGEventRef RZTapCB(CGEventTapProxy proxy, CGEventType type, CGEventRef ev
         }
         self.snapKind = kind;
         self.snapSince = CFAbsoluteTimeGetCurrent();
-        if (snapDelay > 0.001 && self.snapActive) {
-            self.snapActive = NO;
-            self.shownSnapRect = NSZeroRect;
-            dispatch_async(dispatch_get_main_queue(), ^{ [RZFootprint.shared hide]; });
+        if (snapDelay > 0.001) {
+            if (self.snapActive) {
+                self.snapActive = NO;
+                self.shownSnapRect = NSZeroRect;
+                dispatch_async(dispatch_get_main_queue(), ^{ [RZFootprint.shared hide]; });
+            }
+            uint64_t gen = self.dragSessionGen;
+            CFAbsoluteTime since = self.snapSince;
+            NSString *expectedKind = [kind copy];
+            int64_t delayNs = (int64_t)((snapDelay + 0.005) * NSEC_PER_SEC);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delayNs), dispatch_get_main_queue(), ^{
+                if (self.dragSessionGen == gen && self.mouseDownFlag && self.dragging &&
+                    !self.overlayActive && !self.triggerDown &&
+                    [self.snapKind isEqualToString:expectedKind] &&
+                    fabs(self.snapSince - since) < 0.0001) {
+                    [self updateSnapWithMouse:self.lastPointer];
+                }
+            });
         }
     }
     if (snapDelay > 0.001) {
@@ -2406,6 +2517,13 @@ static RZApp *gApp;
 - (void)rebuildMenu;
 @end
 
+static NSMenuItem *RZPopUpAddItem(NSPopUpButton *popup, NSString *title, id representedObject) {
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:(title ?: @"") action:nil keyEquivalent:@""];
+    item.representedObject = representedObject;
+    [popup.menu addItem:item];
+    return item;
+}
+
 @implementation RZEditor
 
 + (instancetype)shared {
@@ -2620,27 +2738,24 @@ static RZApp *gApp;
 
 - (void)syncUsePopup {
     [self.usePopup removeAllItems];
-    [self.usePopup addItemsWithTitles:@[@"All displays", @"Landscape default", @"Portrait default"]];
+    RZPopUpAddItem(self.usePopup, @"All displays", @"all");
+    RZPopUpAddItem(self.usePopup, @"Landscape default", @"landscape");
+    RZPopUpAddItem(self.usePopup, @"Portrait default", @"portrait");
     NSArray<NSScreen *> *screens = NSScreen.screens;
     if (screens.count > 0) {
         [self.usePopup.menu addItem:NSMenuItem.separatorItem];
         for (NSUInteger i = 0; i < screens.count; i++) {
             NSString *title = [NSString stringWithFormat:@"%@ only", RZDisplayNameForScreen(screens[i], i)];
-            [self.usePopup addItemWithTitle:title];
+            RZPopUpAddItem(self.usePopup, title, RZDisplayIDForScreen(screens[i]));
         }
     }
     NSString *uuid = self.editing.uuid;
-    NSInteger sel = -1;
     for (NSUInteger i = 0; i < screens.count; i++) {
         NSString *dID = RZDisplayIDForScreen(screens[i]);
         if ([[RZStore.shared customTemplateUUIDForDisplayID:dID] isEqualToString:uuid]) {
-            sel = 4 + (NSInteger)i; // index after 3 items + separator
-            break;
+            [self.usePopup selectItemAtIndex:(NSInteger)(4 + i)];
+            return;
         }
-    }
-    if (sel >= 0) {
-        [self.usePopup selectItemAtIndex:sel];
-        return;
     }
     BOOL isLandscape = [RZStore.shared.activeUUID isEqualToString:uuid];
     BOOL isPortrait  = [RZStore.shared.activePortraitUUID isEqualToString:uuid];
@@ -2648,6 +2763,10 @@ static RZApp *gApp;
     if (isPortrait && !isLandscape)      idx = 2;
     else if (isLandscape && RZStore.shared.activePortraitUUID) idx = 1;
     [self.usePopup selectItemAtIndex:idx];
+}
+
+- (void)refreshIfLoaded {
+    if (self.view) [self viewRefreshed];
 }
 
 - (void)markDirty {
@@ -2832,16 +2951,13 @@ static RZApp *gApp;
     self.editing.zones = RZCopyZones(self.canvas.zones);
     [RZStore.shared upsert:self.editing];
     NSInteger sel = self.usePopup.indexOfSelectedItem;
-    if (sel == 1) { // landscape default
+    NSString *rep = self.usePopup.selectedItem.representedObject;
+    if ([rep isEqualToString:@"landscape"]) {
         RZStore.shared.activeUUID = self.editing.uuid;
-    } else if (sel == 2) { // portrait default
+    } else if ([rep isEqualToString:@"portrait"]) {
         RZStore.shared.activePortraitUUID = self.editing.uuid;
-    } else if (sel >= 4) { // specific monitor
-        NSUInteger sIdx = (NSUInteger)(sel - 4);
-        if (sIdx < NSScreen.screens.count) {
-            NSString *dID = RZDisplayIDForScreen(NSScreen.screens[sIdx]);
-            [RZStore.shared setTemplateUUID:self.editing.uuid forDisplayID:dID];
-        }
+    } else if (sel >= 4 && rep.length) {
+        [RZStore.shared setTemplateUUID:self.editing.uuid forDisplayID:rep];
     } else { // all displays: one template everywhere, which clears all splits and monitor overrides
         RZStore.shared.activeUUID = self.editing.uuid;
         RZStore.shared.activePortraitUUID = nil;
@@ -2955,6 +3071,10 @@ static RZApp *gApp;
     if (!self.view) [self build];
     [self refreshTitles];
     return self.view;
+}
+
+- (void)refreshIfLoaded {
+    if (self.view) [self refreshTitles];
 }
 
 - (void)cancelRecording {
@@ -4309,16 +4429,13 @@ static NSArray<NSArray<NSString *> *> *RZOptionsForArea(NSString *area, BOOL isP
                                (s == screens.firstObject) ? @" · Main" : @"",
                                hasCustom ? @"Custom" : (isPort ? @"Portrait Default" : @"Landscape Default"),
                                s.frame.size.width, s.frame.size.height];
-            [self.targetPopup addItemWithTitle:title];
-            self.targetPopup.lastItem.representedObject = dID;
+            RZPopUpAddItem(self.targetPopup, title, dID);
         }
         [self.targetPopup.menu addItem:NSMenuItem.separatorItem];
     }
 
-    [self.targetPopup addItemWithTitle:@"🖥  Landscape Displays (Default)"];
-    self.targetPopup.lastItem.representedObject = @"landscape";
-    [self.targetPopup addItemWithTitle:@"📱  Portrait Displays (Default)"];
-    self.targetPopup.lastItem.representedObject = @"portrait";
+    RZPopUpAddItem(self.targetPopup, @"🖥  Landscape Displays (Default)", @"landscape");
+    RZPopUpAddItem(self.targetPopup, @"📱  Portrait Displays (Default)", @"portrait");
 
     NSInteger selIdx = 0;
     if (self.selectedDisplayID.length) {
@@ -4416,14 +4533,14 @@ static NSArray<NSArray<NSString *> *> *RZOptionsForArea(NSString *area, BOOL isP
             ? (RZStore.shared.activePortraitUUID ? [RZStore.shared findUUID:RZStore.shared.activePortraitUUID] : RZStore.shared.active)
             : RZStore.shared.active;
         NSString *defTitle = [NSString stringWithFormat:@"Default (%@)", defT ? defT.name : @"Halves"];
-        [self.gridTemplatePopup addItemWithTitle:defTitle];
+        RZPopUpAddItem(self.gridTemplatePopup, defTitle, nil);
         [self.gridTemplatePopup.menu addItem:NSMenuItem.separatorItem];
 
         NSString *customUUID = [RZStore.shared customTemplateUUIDForDisplayID:self.selectedDisplayID];
         NSInteger mSel = 0;
         for (NSUInteger ti = 0; ti < RZStore.shared.templates.count; ti++) {
             RZTemplate *t = RZStore.shared.templates[ti];
-            [self.gridTemplatePopup addItemWithTitle:t.name];
+            RZPopUpAddItem(self.gridTemplatePopup, t.name, nil);
             if (customUUID && [t.uuid isEqualToString:customUUID]) {
                 mSel = (NSInteger)(ti + 2);
             }
@@ -4431,12 +4548,12 @@ static NSArray<NSArray<NSString *> *> *RZOptionsForArea(NSString *area, BOOL isP
         [self.gridTemplatePopup selectItemAtIndex:mSel];
     } else if (isPort) {
         NSString *activeName = RZStore.shared.active.name;
-        [self.gridTemplatePopup addItemWithTitle:[NSString stringWithFormat:@"(Same as Landscape: %@)", activeName]];
+        RZPopUpAddItem(self.gridTemplatePopup, [NSString stringWithFormat:@"(Same as Landscape: %@)", activeName], nil);
         [self.gridTemplatePopup.menu addItem:NSMenuItem.separatorItem];
         NSInteger pSel = 0;
         for (NSUInteger ti = 0; ti < RZStore.shared.templates.count; ti++) {
             RZTemplate *t = RZStore.shared.templates[ti];
-            [self.gridTemplatePopup addItemWithTitle:t.name];
+            RZPopUpAddItem(self.gridTemplatePopup, t.name, nil);
             if (RZStore.shared.activePortraitUUID && [t.uuid isEqualToString:RZStore.shared.activePortraitUUID]) {
                 pSel = (NSInteger)(ti + 2);
             }
@@ -4446,7 +4563,7 @@ static NSArray<NSArray<NSString *> *> *RZOptionsForArea(NSString *area, BOOL isP
         NSInteger lSel = 0;
         for (NSUInteger ti = 0; ti < RZStore.shared.templates.count; ti++) {
             RZTemplate *t = RZStore.shared.templates[ti];
-            [self.gridTemplatePopup addItemWithTitle:t.name];
+            RZPopUpAddItem(self.gridTemplatePopup, t.name, nil);
             if ([t.uuid isEqualToString:RZStore.shared.activeUUID]) lSel = (NSInteger)ti;
         }
         [self.gridTemplatePopup selectItemAtIndex:lSel];
@@ -5293,8 +5410,8 @@ static NSString *RZCurrentDeviceName(void) {
         [RZHotkeys.shared reload];
         [RZDrag.shared reloadEventTap];
         [RZMonitorsUI.shared refresh];
-        [RZShortcutsUI.shared viewRefreshed];
-        [RZEditor.shared viewRefreshed];
+        [RZShortcutsUI.shared refreshIfLoaded];
+        [RZEditor.shared refreshIfLoaded];
         [RZGeneralUI.shared refresh];
         [gApp rebuildMenu];
     };
@@ -5901,7 +6018,7 @@ static NSArray<NSArray *> *RZHighlightColorPresets(void) {
 
 #pragma mark - Settings window
 
-@interface RZSettings () <NSWindowDelegate>
+@interface RZSettings () <NSWindowDelegate, NSTabViewDelegate>
 @property (nonatomic, strong) NSWindow *window;
 @property (nonatomic, strong) NSTabView *tabs;
 + (instancetype)shared;
@@ -5966,6 +6083,7 @@ static NSArray<NSArray *> *RZHighlightColorPresets(void) {
     // Tabs
     NSRect tabFrame = NSMakeRect(10, 10, cv.bounds.size.width - 20, cv.bounds.size.height - 20);
     self.tabs = [[NSTabView alloc] initWithFrame:tabFrame];
+    self.tabs.delegate = self;
     self.tabs.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
     NSTabViewItem *t1 = [[NSTabViewItem alloc] initWithIdentifier:@"monitors"];
@@ -5993,8 +6111,15 @@ static NSArray<NSArray *> *RZHighlightColorPresets(void) {
     self.window = w;
 }
 
+- (void)tabView:(NSTabView *)tabView willSelectTabViewItem:(NSTabViewItem *)tabViewItem {
+    [RZShortcutsUI.shared cancelRecording];
+    [RZEditor.shared cancelRecording];
+}
+
 - (void)windowDidResignKey:(NSNotification *)notification {
     [notification.object makeFirstResponder:nil];
+    [RZShortcutsUI.shared cancelRecording];
+    [RZEditor.shared cancelRecording];
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
@@ -6112,6 +6237,7 @@ static NSImage *RZMenuBarImage(BOOL trusted) {
             [RZDrag.shared start];
             if (RZDrag.shared.running) {
                 [t invalidate];
+                self.permissionTimer = nil;
                 [self setMenuBarTrusted:YES];
                 RZLog(@"permission granted, layer active");
                 [self rebuildMenu];
@@ -6147,6 +6273,7 @@ static NSImage *RZMenuBarImage(BOOL trusted) {
     [RZStore.shared invalidateCaches];
     [self rebuildMenu];
     [RZOverlay.shared hide];
+    [RZFootprint.shared hide];
     [RZMonitorsUI.shared refresh];
 }
 
